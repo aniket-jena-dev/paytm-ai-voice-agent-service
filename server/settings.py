@@ -1,0 +1,119 @@
+import os
+import re
+from dataclasses import dataclass, field
+from typing import Annotated, Literal
+from urllib.parse import urlsplit
+from uuid import UUID
+
+from pydantic import BaseModel, ConfigDict, StringConstraints
+
+Preset = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}$")]
+LanguageCode = Literal["en-IN", "en-US", "hi-IN"]
+LANGUAGES = {"en-IN": "Indian English", "en-US": "US English", "hi-IN": "Hindi"}
+
+
+class ContractModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+
+class SpeechToText(ContractModel):
+    provider: Literal["deepgram"]
+    model: Preset
+
+
+class LanguageModel(ContractModel):
+    provider: Literal["gemini"]
+    model: Preset
+
+
+class TextToSpeech(ContractModel):
+    provider: Literal["cartesia"]
+    voice: Preset
+
+
+class Agent(ContractModel):
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
+    systemPrompt: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=12000)]
+    firstMessage: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1000)]
+    language: LanguageCode
+    stt: SpeechToText
+    llm: LanguageModel
+    tts: TextToSpeech
+
+
+class Provision(ContractModel):
+    version: Literal[1]
+    callId: UUID
+    agent: Agent
+    eventUrl: Annotated[str, StringConstraints(max_length=512)]
+
+
+class Offer(ContractModel):
+    type: Literal["offer"]
+    sdp: Annotated[str, StringConstraints(min_length=1, max_length=128000)]
+
+
+def required(name: str) -> str:
+    value = os.getenv(name, "").strip()
+    if not value:
+        raise ValueError(f"Set {name} before starting the voice service")
+    return value
+
+
+def origin(name: str) -> str:
+    value = required(name).removesuffix("/")
+    parts = urlsplit(value)
+    hostname = parts.hostname
+    if (not hostname or parts.username or parts.password or parts.path or parts.query
+        or parts.fragment or not re.fullmatch(r"[A-Za-z0-9.\-:\[\]]+", parts.netloc)
+        or value != f"{parts.scheme}://{parts.netloc}"
+        or (parts.scheme != "https" and not (
+            parts.scheme == "http" and hostname in {"127.0.0.1", "localhost", "::1"}
+        ))):
+        raise ValueError(f"{name} must be an HTTPS or loopback HTTP origin")
+    _ = parts.port  # Reject malformed ports during startup.
+    return value
+
+
+@dataclass(frozen=True)
+class Settings:
+    public_origin: str
+    pai_origin: str
+    token: str = field(repr=False)
+    webhook_secret: str = field(repr=False)
+    deepgram_key: str = field(repr=False)
+    gemini_key: str = field(repr=False)
+    cartesia_key: str = field(repr=False)
+    cartesia_voice_id: str
+    deepgram_model: str = "nova-3"
+    gemini_model: str = "gemini-3.5-flash-lite"
+
+    @classmethod
+    def from_env(cls):
+        token = required("VOICE_SERVICE_TOKEN")
+        secret = required("VOICE_WEBHOOK_SECRET")
+        if min(len(token), len(secret)) < 32 or token == secret or not token.isascii():
+            raise ValueError("Set distinct voice secrets of at least 32 characters")
+        return cls(
+            public_origin=origin("VOICE_PUBLIC_ORIGIN"),
+            pai_origin=origin("PAI_ORIGIN"),
+            token=token,
+            webhook_secret=secret,
+            deepgram_key=required("DEEPGRAM_API_KEY"),
+            gemini_key=required("GOOGLE_API_KEY"),
+            cartesia_key=required("CARTESIA_API_KEY"),
+            cartesia_voice_id=str(UUID(required("CARTESIA_VOICE_ID"))),
+            deepgram_model=os.getenv("DEEPGRAM_MODEL", "nova-3"),
+            gemini_model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite"),
+        )
+
+    @property
+    def callback(self) -> str:
+        return f"{self.pai_origin}/api/voice/events"
+
+    def supports(self, agent: Agent) -> bool:
+        return (
+            agent.stt.model == self.deepgram_model
+            and agent.llm.model == self.gemini_model
+            and agent.tts.voice in {"default", self.cartesia_voice_id}
+        )

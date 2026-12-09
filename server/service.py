@@ -1,0 +1,320 @@
+"""PAI v1 browser test signaling and lifecycle callbacks."""
+
+import asyncio
+import hashlib
+import hmac
+import json
+import secrets
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from time import monotonic, time
+from typing import Literal, TypeVar
+from uuid import UUID, uuid4
+
+import httpx
+from dotenv import load_dotenv
+from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.middleware.cors import CORSMiddleware
+from loguru import logger
+from pipecat.transports.smallwebrtc.connection import SmallWebRTCConnection
+from pydantic import BaseModel, ValidationError
+
+from bot import run_bot
+from settings import LANGUAGES, Offer, Provision, Settings
+
+TOKEN_SECONDS = 120
+CONNECT_SECONDS = 30
+MEDIA_SECONDS = 600
+RETAIN_SECONDS = 900
+MAX_ACTIVE = 4
+MAX_SESSIONS = 100
+EventKind = Literal["connected", "completed", "failed", "cancelled"]
+
+
+def timestamp(now: datetime | None = None) -> str:
+    return (now or datetime.now(UTC)).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def signed_headers(secret: str, body: bytes, stamp: str) -> dict[str, str]:
+    signed = stamp.encode() + b"." + body
+    digest = hmac.new(secret.encode(), signed, hashlib.sha256).hexdigest()
+    return {
+        "content-type": "application/json",
+        "x-pai-timestamp": stamp,
+        "x-pai-signature": "sha256=" + digest,
+    }
+
+
+def has_token(request: Request, expected: str) -> bool:
+    value = request.headers.get("authorization", "").encode()
+    return secrets.compare_digest(value, ("Bearer " + expected).encode())
+
+
+Payload = TypeVar("Payload", bound=BaseModel)
+
+
+async def read_payload(request: Request, model: type[Payload], max_size: int) -> Payload:
+    data = bytearray()
+    async for chunk in request.stream():
+        data.extend(chunk)
+        if len(data) > max_size:
+            raise HTTPException(413, "Request body too large")
+    try:
+        return model.model_validate_json(bytes(data))
+    except ValidationError as error:
+        raise HTTPException(422, "Invalid voice request") from error
+
+
+@dataclass
+class Session:
+    provision: Provision
+    token: str = field(default_factory=lambda: secrets.token_urlsafe(32), repr=False)
+    expires_at: datetime = field(
+        default_factory=lambda: datetime.now(UTC) + timedelta(seconds=TOKEN_SECONDS),
+    )
+    deadline: float = field(default_factory=lambda: monotonic() + TOKEN_SECONDS)
+    stop: asyncio.Event = field(default_factory=asyncio.Event)
+    offered: bool = False
+    started: float | None = None
+    terminal: bool = False
+    delivery: asyncio.Task | None = None
+
+
+class Sessions:
+    def __init__(self, settings: Settings, client: httpx.AsyncClient):
+        self.settings = settings
+        self.client = client
+        self.records: dict[UUID, Session] = {}
+        self.tasks: set[asyncio.Task] = set()
+
+    def spawn(self, coroutine):
+        task = asyncio.create_task(coroutine)
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
+        return task
+
+    def queue_event(self, session: Session, kind: EventKind, outcome: str | None = None):
+        event_id = uuid4()
+        call_id = session.provision.callId
+        data: dict[str, object] = {
+            "version": 1, "id": str(event_id), "callId": str(call_id),
+            "type": kind, "occurredAt": timestamp(),
+        }
+        if outcome is not None:
+            data["outcome"] = outcome
+            if session.started is not None:
+                data["durationSeconds"] = min(MEDIA_SECONDS, int(monotonic() - session.started))
+        body = json.dumps(data, separators=(",", ":")).encode()
+        previous = session.delivery
+
+        async def deliver():
+            if previous is not None:
+                await previous
+            for delay in (0, 0.25, 1, 2):
+                await asyncio.sleep(delay)
+                try:
+                    response = await self.client.post(
+                        self.settings.callback, content=body,
+                        headers=signed_headers(self.settings.webhook_secret, body, str(int(time()))),
+                    )
+                    if response.is_success:
+                        return
+                    if response.status_code < 500:
+                        break
+                except httpx.TransportError:
+                    continue
+            logger.warning("PAI did not acknowledge {} for {}", kind, call_id)
+
+        session.delivery = self.spawn(deliver())
+
+    def connected(self, session: Session) -> bool:
+        if session.terminal or session.started is not None:
+            return False
+        session.started = monotonic()
+        session.deadline = session.started + MEDIA_SECONDS
+        self.queue_event(session, "connected")
+        return True
+
+    def finish(self, session: Session, kind: EventKind, outcome: str) -> None:
+        if session.terminal:
+            return
+        session.terminal = True
+        session.deadline = monotonic() + RETAIN_SECONDS
+        session.stop.set()
+        self.queue_event(session, kind, outcome)
+
+    async def run(self, session: Session, peer: SmallWebRTCConnection):
+        def on_finish(outcome: str):
+            completed = outcome == "Peer disconnected" and session.started is not None
+            self.finish(session, "completed" if completed else "failed", outcome)
+
+        try:
+            if not session.terminal:
+                await run_bot(
+                    peer, session.provision.agent, self.settings, session.stop,
+                    lambda: self.connected(session), on_finish,
+                )
+            if not session.terminal:
+                self.finish(session, "failed", "Voice pipeline stopped unexpectedly")
+        except Exception as error:
+            logger.warning("Pipeline stopped for {} ({})", session.provision.callId, type(error).__name__)
+            self.finish(session, "failed", "Voice pipeline failed")
+        finally:
+            await peer.disconnect()
+
+    def expire(self, call_id: UUID, session: Session):
+        if monotonic() < session.deadline:
+            return
+        if session.terminal:
+            self.records.pop(call_id, None)
+        elif session.started is not None:
+            self.finish(session, "completed", "Test call reached its time limit")
+        elif session.offered:
+            self.finish(session, "failed", "Browser audio did not connect")
+        else:
+            self.finish(session, "cancelled", "Test credential expired")
+
+    async def sweep(self):
+        while True:
+            await asyncio.sleep(1)
+            for call_id, session in list(self.records.items()):
+                self.expire(call_id, session)
+
+
+def selector_loop() -> asyncio.AbstractEventLoop:
+    """Use selector-based socket I/O for the local Windows WebRTC service."""
+    return asyncio.SelectorEventLoop()
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    if settings is None:
+        load_dotenv()
+        settings = Settings.from_env()
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        async with httpx.AsyncClient(timeout=3, follow_redirects=False, trust_env=False) as client:
+            sessions = Sessions(settings, client)
+            app.state.sessions = sessions
+            sweeper = asyncio.create_task(sessions.sweep())
+            try:
+                yield
+            finally:
+                sweeper.cancel()
+                await asyncio.gather(sweeper, return_exceptions=True)
+                for session in sessions.records.values():
+                    sessions.finish(session, "cancelled", "Voice service stopped")
+                if sessions.tasks:
+                    _, pending = await asyncio.wait(sessions.tasks, timeout=8)
+                    for task in pending:
+                        task.cancel()
+                    await asyncio.gather(*pending, return_exceptions=True)
+
+    app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    app.add_middleware(
+        CORSMiddleware, allow_origins=[settings.pai_origin], allow_methods=["POST"],
+        allow_headers=["Authorization", "Content-Type"],
+    )
+
+    @app.get("/healthz")
+    async def health():
+        return {"status": "ok"}
+
+    @app.get("/v1/test-presets")
+    async def presets(request: Request, response: Response):
+        if not has_token(request, settings.token):
+            raise HTTPException(401, "Unauthorized")
+        response.headers["cache-control"] = "no-store"
+        return {
+            "version": 1,
+            "languages": list(LANGUAGES),
+            "stt": {"provider": "deepgram", "model": settings.deepgram_model},
+            "llm": {"provider": "gemini", "model": settings.gemini_model},
+            "tts": {"provider": "cartesia", "voice": "default"},
+        }
+
+    @app.post("/v1/test-sessions")
+    async def provision(request: Request, response: Response):
+        if not has_token(request, settings.token):
+            raise HTTPException(401, "Unauthorized")
+        payload = await read_payload(request, Provision, 64 * 1024)
+        if payload.eventUrl != settings.callback:
+            raise HTTPException(422, "Unrecognized callback URL")
+        if not settings.supports(payload.agent):
+            raise HTTPException(422, "Unsupported agent preset")
+
+        sessions: Sessions = request.app.state.sessions
+        session = sessions.records.get(payload.callId)
+        if session is not None:
+            sessions.expire(payload.callId, session)
+            if session.provision != payload or session.offered or session.terminal:
+                raise HTTPException(409, "Test session already used")
+        else:
+            active = sum(not entry.terminal for entry in sessions.records.values())
+            if active >= MAX_ACTIVE or len(sessions.records) >= MAX_SESSIONS:
+                raise HTTPException(503, "Voice test capacity reached")
+            session = Session(payload)
+            sessions.records[payload.callId] = session
+
+        response.headers["cache-control"] = "no-store"
+        return {
+            "version": 1, "token": session.token, "expiresAt": timestamp(session.expires_at),
+            "offerUrl": f"{settings.public_origin}/v1/test-sessions/{payload.callId}/offer",
+        }
+
+    @app.post("/v1/test-sessions/{call_id}/offer")
+    async def offer(call_id: UUID, request: Request, response: Response):
+        if request.headers.get("origin") != settings.pai_origin:
+            raise HTTPException(403, "Unrecognized browser origin")
+        sessions: Sessions = request.app.state.sessions
+        session = sessions.records.get(call_id)
+        if session is None or not has_token(request, session.token):
+            raise HTTPException(401, "Invalid test credential")
+        payload = await read_payload(request, Offer, 136 * 1024)
+        sessions.expire(call_id, session)
+        if session.offered or session.terminal:
+            raise HTTPException(409, "Test credential already used or expired")
+
+        session.offered = True
+        session.deadline = monotonic() + CONNECT_SECONDS
+        peer = SmallWebRTCConnection(connection_timeout_secs=CONNECT_SECONDS)
+        accepted = False
+        try:
+            lines = payload.sdp.splitlines()
+            media = [line for line in lines if line.startswith("m=")]
+            if not lines or lines[0] != "v=0" or len(media) != 1 or not media[0].startswith("m=audio "):
+                raise ValueError("Expected one WebRTC audio track")
+            async with asyncio.timeout(12):
+                await peer.initialize(payload.sdp, payload.type)
+            answer = peer.get_answer()
+            if not answer or session.terminal:
+                raise ValueError("Session cannot connect")
+            accepted = True
+        except asyncio.CancelledError:
+            sessions.finish(session, "failed", "Browser audio negotiation was cancelled")
+            raise
+        except Exception as error:
+            sessions.finish(session, "failed", "Could not negotiate browser audio")
+            raise HTTPException(422, "Could not negotiate browser audio") from error
+        finally:
+            if not accepted:
+                await peer.disconnect()
+        sessions.spawn(sessions.run(session, peer))
+        response.headers["cache-control"] = "no-store"
+        return {"type": answer["type"], "sdp": answer["sdp"]}
+
+    @app.delete("/v1/test-sessions/{call_id}", status_code=204)
+    async def end(call_id: UUID, request: Request):
+        if not has_token(request, settings.token):
+            raise HTTPException(401, "Unauthorized")
+        sessions: Sessions = request.app.state.sessions
+        session = sessions.records.get(call_id)
+        if session is not None:
+            sessions.finish(
+                session, "completed" if session.started is not None else "cancelled",
+                "Operator ended the test",
+            )
+        return Response(status_code=204)
+
+    return app

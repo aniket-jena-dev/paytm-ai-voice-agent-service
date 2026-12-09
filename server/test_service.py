@@ -1,0 +1,161 @@
+import asyncio
+import hashlib
+import hmac
+import json
+import unittest
+from time import monotonic
+from unittest.mock import AsyncMock, patch
+from uuid import uuid4
+
+import httpx
+from aiortc import AudioStreamTrack, RTCPeerConnection, RTCSessionDescription
+from fastapi.testclient import TestClient
+
+from service import Session, Sessions, create_app
+from settings import Provision, Settings
+
+SETTINGS = Settings(
+    public_origin="http://127.0.0.1:7860",
+    pai_origin="http://localhost:3044",
+    token="test-service-auth-token-" + "a" * 32,
+    webhook_secret="test-webhook-secret-" + "b" * 32,
+    deepgram_key="fixture",
+    gemini_key="fixture",
+    cartesia_key="fixture",
+    cartesia_voice_id=str(uuid4()),
+)
+HEADERS = {"Authorization": "Bearer " + SETTINGS.token}
+SESSIONS = "/v1/test-sessions"
+
+
+def payload():
+    return {
+        "version": 1,
+        "callId": str(uuid4()),
+        "eventUrl": SETTINGS.callback,
+        "agent": {
+            "name": "Synthetic PAI test",
+            "systemPrompt": "Answer brief test questions.",
+            "firstMessage": "Hello from the voice test.",
+            "language": "en-IN",
+            "stt": {"provider": "deepgram", "model": SETTINGS.deepgram_model},
+            "llm": {"provider": "gemini", "model": SETTINGS.gemini_model},
+            "tts": {"provider": "cartesia", "voice": "default"},
+        },
+    }
+
+
+class ContractTests(unittest.TestCase):
+    def setUp(self):
+        self.patcher = patch("service.httpx.AsyncClient.post", new_callable=AsyncMock)
+        self.callback = self.patcher.start()
+        self.addCleanup(self.patcher.stop)
+        self.callback.return_value = httpx.Response(200)
+        self.client = TestClient(create_app(SETTINGS))
+        self.client.__enter__()
+        self.addCleanup(self.client.__exit__, None, None, None)
+
+    def test_auth_and_presets(self):
+        self.assertEqual(self.client.get("/v1/test-presets").status_code, 401)
+        presets = self.client.get("/v1/test-presets", headers=HEADERS).json()
+        self.assertEqual(presets["tts"], {"provider": "cartesia", "voice": "default"})
+        self.assertEqual(self.client.post(SESSIONS, json=payload()).status_code, 401)
+        wrong_callback = {**payload(), "eventUrl": SETTINGS.callback + "/other"}
+        self.assertEqual(self.client.post(SESSIONS, json=wrong_callback, headers=HEADERS).status_code, 422)
+        unsupported = payload()
+        unsupported["agent"]["llm"]["model"] = "model-from-a-different-service"
+        self.assertEqual(self.client.post(SESSIONS, json=unsupported, headers=HEADERS).status_code, 422)
+
+    def test_idempotent_create_and_end(self):
+        data = payload()
+        first = self.client.post(SESSIONS, json=data, headers=HEADERS)
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(first.json(), self.client.post(SESSIONS, json=data, headers=HEADERS).json())
+        data["agent"]["firstMessage"] = "Changed while provisioning"
+        self.assertEqual(self.client.post(SESSIONS, json=data, headers=HEADERS).status_code, 409)
+        endpoint = f"{SESSIONS}/{data['callId']}"
+        self.assertEqual(self.client.delete(endpoint, headers=HEADERS).status_code, 204)
+        self.assertEqual(self.client.delete(endpoint, headers=HEADERS).status_code, 204)
+        self.assertEqual(self.client.post(SESSIONS, json=data, headers=HEADERS).status_code, 409)
+
+    def test_origin_and_single_offer(self):
+        data = payload()
+        provisioned = self.client.post(SESSIONS, json=data, headers=HEADERS).json()
+        endpoint = f"{SESSIONS}/{data['callId']}/offer"
+        browser_headers = {"Authorization": "Bearer " + provisioned["token"]}
+        offer = {"type": "offer", "sdp": "invalid"}
+        self.assertEqual(self.client.post(endpoint, json=offer, headers=browser_headers).status_code, 403)
+        browser_headers["Origin"] = SETTINGS.pai_origin
+        self.assertEqual(self.client.post(endpoint, json=offer, headers=browser_headers).status_code, 422)
+        self.assertEqual(self.client.post(endpoint, json=offer, headers=browser_headers).status_code, 409)
+
+    def test_non_trickle_audio_offer(self):
+        async def negotiate():
+            data = payload()
+            provisioned = self.client.post(SESSIONS, json=data, headers=HEADERS).json()
+            browser = RTCPeerConnection()
+            browser.addTrack(AudioStreamTrack())
+            try:
+                await browser.setLocalDescription(await browser.createOffer())
+                description = browser.localDescription
+                response = self.client.post(
+                    f"{SESSIONS}/{data['callId']}/offer",
+                    json={"type": description.type, "sdp": description.sdp},
+                    headers={"Authorization": "Bearer " + provisioned["token"], "Origin": SETTINGS.pai_origin},
+                )
+                self.assertEqual(response.status_code, 200)
+                await browser.setRemoteDescription(RTCSessionDescription(**response.json()))
+                async with asyncio.timeout(10):
+                    while browser.connectionState != "connected":
+                        await asyncio.sleep(0.02)
+                self.assertEqual(self.client.delete(f"{SESSIONS}/{data['callId']}", headers=HEADERS).status_code, 204)
+            finally:
+                await browser.close()
+
+        async def stub_pipeline(peer, _agent, _settings, stop, connected, _finish):
+            @peer.event_handler("connected")
+            async def on_connected(_peer):
+                connected()
+            await peer.connect()
+            await stop.wait()
+
+        with patch("service.run_bot", stub_pipeline):
+            asyncio.run(negotiate())
+
+
+class CallbackTests(unittest.IsolatedAsyncioTestCase):
+    async def test_retry_signatures_and_terminal_state(self):
+        attempts = []
+
+        def handler(request):
+            stamp = request.headers["x-pai-timestamp"].encode()
+            signature = hmac.new(
+                SETTINGS.webhook_secret.encode(), stamp + b"." + request.content, hashlib.sha256,
+            ).hexdigest()
+            self.assertEqual(request.headers["x-pai-signature"], "sha256=" + signature)
+            self.assertEqual(str(request.url), SETTINGS.callback)
+            attempts.append(json.loads(request.content))
+            return httpx.Response(503 if len(attempts) == 1 else 200)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            sessions = Sessions(SETTINGS, client)
+            session = Session(Provision.model_validate(payload()))
+            self.assertTrue(sessions.connected(session))
+            sessions.finish(session, "completed", "Operator ended the test")
+            sessions.finish(session, "failed", "Late failure")
+            self.assertFalse(sessions.connected(session))
+            assert session.delivery is not None
+            await session.delivery
+            self.assertEqual([event["type"] for event in attempts], ["connected", "connected", "completed"])
+            self.assertEqual(attempts[0], attempts[1])
+            self.assertIn("durationSeconds", attempts[2])
+
+    async def test_unused_session_expires(self):
+        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200))) as client:
+            sessions = Sessions(SETTINGS, client)
+            session = Session(Provision.model_validate(payload()), deadline=monotonic() - 1)
+            sessions.expire(session.provision.callId, session)
+            self.assertTrue(session.terminal)
+            self.assertTrue(session.stop.is_set())
+            assert session.delivery is not None
+            await session.delivery
