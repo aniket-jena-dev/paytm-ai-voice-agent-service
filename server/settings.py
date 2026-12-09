@@ -5,10 +5,12 @@ from typing import Annotated, Literal
 from urllib.parse import urlsplit
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, StringConstraints
+from pydantic import BaseModel, ConfigDict, StringConstraints, field_validator
 
 Preset = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}$")]
 LanguageCode = Literal["en-IN", "en-US", "hi-IN"]
+MAX_SYSTEM_PROMPT_BYTES = 1024 * 1024
+MAX_AGENT_REQUEST_BYTES = MAX_SYSTEM_PROMPT_BYTES * 6 + 32 * 1024
 LANGUAGES = {"en-IN": "Indian English", "en-US": "US English", "hi-IN": "Hindi"}
 
 
@@ -33,12 +35,19 @@ class TextToSpeech(ContractModel):
 
 class Agent(ContractModel):
     name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
-    systemPrompt: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=12000)]
-    firstMessage: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1000)]
+    systemPrompt: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=MAX_SYSTEM_PROMPT_BYTES)]
+    firstMessage: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1000)] | None = None
     language: LanguageCode
     stt: SpeechToText
     llm: LanguageModel
     tts: TextToSpeech
+
+    @field_validator("systemPrompt")
+    @classmethod
+    def validate_prompt(cls, value: str) -> str:
+        if len(value.encode("utf-8")) > MAX_SYSTEM_PROMPT_BYTES or "\x00" in value:
+            raise ValueError("Invalid UTF-8 system prompt")
+        return value
 
 
 class Provision(ContractModel):

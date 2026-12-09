@@ -21,7 +21,7 @@ from pipecat.transports.smallwebrtc.connection import SmallWebRTCConnection
 from pydantic import BaseModel, ValidationError
 
 from bot import run_bot
-from settings import LANGUAGES, Offer, Provision, Settings
+from settings import LANGUAGES, MAX_AGENT_REQUEST_BYTES, Offer, Provision, Settings
 
 TOKEN_SECONDS = 120
 CONNECT_SECONDS = 30
@@ -238,7 +238,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def provision(request: Request, response: Response):
         if not has_token(request, settings.token):
             raise HTTPException(401, "Unauthorized")
-        payload = await read_payload(request, Provision, 64 * 1024)
+        payload = await read_payload(request, Provision, MAX_AGENT_REQUEST_BYTES)
         if payload.eventUrl != settings.callback:
             raise HTTPException(422, "Unrecognized callback URL")
         if not settings.supports(payload.agent):

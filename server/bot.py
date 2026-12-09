@@ -83,7 +83,7 @@ async def run_bot(
 
     @transport.event_handler("on_client_connected")
     async def on_client_connected(_transport, _client):
-        if connected():
+        if connected() and agent.firstMessage:
             await worker.queue_frames([TTSSpeakFrame(agent.firstMessage, append_to_context=True)])
 
     @transport.event_handler("on_client_disconnected")

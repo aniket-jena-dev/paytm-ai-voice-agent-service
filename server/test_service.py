@@ -66,6 +66,14 @@ class ContractTests(unittest.TestCase):
         unsupported["agent"]["llm"]["model"] = "model-from-a-different-service"
         self.assertEqual(self.client.post(SESSIONS, json=unsupported, headers=HEADERS).status_code, 422)
 
+    def test_large_prompt_without_a_first_message(self):
+        data = payload()
+        data["agent"].pop("firstMessage")
+        data["agent"]["systemPrompt"] = "क" * 250_000
+        self.assertEqual(self.client.post(SESSIONS, json=data, headers=HEADERS).status_code, 200)
+        data["agent"]["systemPrompt"] = "क" * 400_000
+        self.assertEqual(self.client.post(SESSIONS, json=data, headers=HEADERS).status_code, 422)
+
     def test_idempotent_create_and_end(self):
         data = payload()
         first = self.client.post(SESSIONS, json=data, headers=HEADERS)
