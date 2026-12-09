@@ -50,9 +50,11 @@ async def run_bot(
         connection, TransportParams(audio_in_enabled=True, audio_out_enabled=True),
     )
     language = Language(agent.language)
+    # Deepgram Nova-3 accepts Hindi as "hi"; Cartesia accepts the regional locale.
+    stt_language = Language.HI if language == Language.HI_IN else language
     stt = DeepgramSTTService(
         api_key=settings.deepgram_key,
-        settings=DeepgramSTTService.Settings(model=agent.stt.model, language=language),
+        settings=DeepgramSTTService.Settings(model=agent.stt.model, language=stt_language),
     )
     tts = CartesiaTTSService(
         api_key=settings.cartesia_key,
@@ -91,9 +93,16 @@ async def run_bot(
         finish("Peer disconnected")
 
     @worker.event_handler("on_pipeline_error")
-    async def on_pipeline_error(_worker, _frame: ErrorFrame):
-        # Provider errors are safe to surface as a general failure. Raw errors can carry input.
-        finish("Voice pipeline failed")
+    async def on_pipeline_error(_worker, frame: ErrorFrame):
+        # Record the failing stage without forwarding provider errors or prompt data.
+        if frame.processor is stt:
+            finish("Deepgram speech recognition failed")
+        elif frame.processor is llm:
+            finish("Gemini response generation failed")
+        elif frame.processor is tts:
+            finish("Cartesia speech synthesis failed")
+        else:
+            finish("Voice pipeline failed")
 
     async def watch_stop():
         await stop.wait()
