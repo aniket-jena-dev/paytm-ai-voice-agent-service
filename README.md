@@ -14,3 +14,9 @@ On Windows, the selector event loop keeps Deepgram's streaming WebSocket respons
 ## Verification
 
 Run `uv run ruff check .` and `uv run python -m unittest -v` from `server`. These checks exercise the local API and lifecycle without provider credentials. A browser call uses your configured providers.
+
+### Meera prompt evaluations
+
+From `server`, run `uv run python evaluate_meera.py` with `GOOGLE_API_KEY` configured in `.env`. The runner uses `GEMINI_MODEL` from that environment and the web app's Meera template by default. Use `--prompt path/to/prompt.md` to test a specific prompt, or `--scenario language_switch --verbose` to inspect the English–Hinglish–English conversation.
+
+The [scripted scenarios](server/evals/meera.yaml) use synthetic caller turns and the same Gemini setup and lead context as a browser rehearsal. A failed assertion exits with a nonzero status and prints the synthetic conversation. The runner retries once after a pipeline error and reports a persistent error separately from a failed assertion. These checks cover product answers, lead context, language switching, a sample of casual Hinglish vocabulary, and guardrails. Use a browser rehearsal to listen for pronunciation and check interruption timing.

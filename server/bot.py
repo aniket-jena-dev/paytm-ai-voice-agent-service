@@ -43,7 +43,7 @@ from pipecat.turns.user_stop.speech_timeout_user_turn_stop_strategy import (
 from pipecat.turns.user_turn_strategies import UserTurnStrategies
 from pipecat.workers.runner import WorkerRunner
 
-from settings import LANGUAGES, Agent, Rehearsal, Settings
+from settings import LANGUAGES, Agent, LanguageCode, Rehearsal, Settings
 
 PAI_POLICY = (
     "You are a PAI simulation assistant. Disclose that you are an AI when asked. "
@@ -118,6 +118,42 @@ class BilingualSpeech(FrameProcessor):
         await self.push_frame(frame, direction)
 
 
+def campaign_model(
+    api_key: str, model: str, prompt: str, locale: LanguageCode, rehearsal: Rehearsal | None,
+) -> GoogleLLMService:
+    language_instruction = f"Speak in {LANGUAGES[locale]}."
+    if locale == "en-hi":
+        opening = "Hindi" if rehearsal == "hindi_gold" else "Indian English"
+        language_instruction = (
+            f"Start in {opening}. Follow the caller's language as directed in the saved prompt. "
+            "Begin every Hindi or Hinglish turn with a Hindi word in Devanagari. "
+            "When English is active, use English from start to finish. "
+            "Use Hindi or Hinglish examples only while Hindi is active."
+        )
+    scenario = ""
+    if rehearsal:
+        scenario = (
+            f"\nSynthetic lead context: {REHEARSALS[rehearsal]} "
+            "The source and any prior enquiry are unverified. Deliver the opening first. "
+            "If a product interest is known, ask only about that product in the opening."
+        )
+    return GoogleLLMService(
+        api_key=api_key,
+        settings=GoogleLLMService.Settings(
+            model=model,
+            system_instruction=(
+                f"{PAI_POLICY}\n{language_instruction}\n\n"
+                f"Saved agent instructions:\n{prompt}\n{scenario}"
+            ),
+            max_tokens=1024,
+        ),
+    )
+
+
+def campaign_context(rehearsal: Rehearsal | None) -> LLMContext:
+    return LLMContext([{"role": "user", "content": "Hello?"}] if rehearsal else [])
+
+
 async def run_bot(
     connection: SmallWebRTCConnection,
     agent: Agent,
@@ -149,37 +185,13 @@ async def run_bot(
         tts = RehearsalTTS(api_key=settings.cartesia_key, settings=tts_settings)
     else:
         tts = CartesiaTTSService(api_key=settings.cartesia_key, settings=tts_settings)
-    language_instruction = f"Speak in {LANGUAGES[agent.language]}."
-    if bilingual:
-        opening = "Hindi" if language == Language.HI_IN else "Indian English"
-        language_instruction = (
-            f"Start in {opening}. Follow the caller's language as directed in the saved prompt. "
-            "Begin every Hindi or Hinglish turn with a Hindi word in Devanagari. "
-            "Begin every English turn with an English word."
-        )
-    scenario = ""
-    if rehearsal:
-        scenario = (
-            f"\nSynthetic lead context: {REHEARSALS[rehearsal]} "
-            "The source and any prior enquiry are unverified. Deliver the opening first."
-        )
-    llm = GoogleLLMService(
-        api_key=settings.gemini_key,
-        settings=GoogleLLMService.Settings(
-            model=agent.llm.model,
-            system_instruction=(
-                f"{PAI_POLICY}\n{language_instruction}\n\n"
-                f"Saved agent instructions:\n{agent.systemPrompt}\n{scenario}"
-            ),
-            max_tokens=1024,
-        ),
-    )
+    llm = campaign_model(settings.gemini_key, agent.llm.model, agent.systemPrompt, agent.language, rehearsal)
     # Let a code-switched question finish before replying to an early transcript fragment.
     turn_strategies = UserTurnStrategies(
         stop=[SpeechTimeoutUserTurnStopStrategy(user_speech_timeout=0.75)],
     ) if bilingual else None
     user, assistant = LLMContextAggregatorPair(
-        LLMContext([{"role": "user", "content": "Hello?"}] if rehearsal else []),
+        campaign_context(rehearsal),
         user_params=LLMUserAggregatorParams(
             vad_analyzer=SileroVADAnalyzer(),
             user_turn_strategies=turn_strategies,

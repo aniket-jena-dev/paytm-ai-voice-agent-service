@@ -175,10 +175,12 @@ class BilingualTests(unittest.IsolatedAsyncioTestCase):
                 await processor.process_frame(LLMFullResponseStartFrame(), FrameDirection.DOWNSTREAM)
                 await processor.process_frame(LLMTextFrame(phrase), FrameDirection.DOWNSTREAM)
             sent = [call.args[0] for call in push.await_args_list]
-        self.assertEqual(
-            [frame.delta.language for frame in sent if isinstance(frame, TTSUpdateSettingsFrame)],
-            [Language.HI_IN, Language.EN_IN],
-        )
+        languages = []
+        for frame in sent:
+            if isinstance(frame, TTSUpdateSettingsFrame):
+                assert frame.delta is not None
+                languages.append(frame.delta.language)
+        self.assertEqual(languages, [Language.HI_IN, Language.EN_IN])
         self.assertIsInstance(sent[1], TTSUpdateSettingsFrame)
         self.assertIsInstance(sent[2], LLMTextFrame)
         self.assertIsInstance(sent[4], TTSUpdateSettingsFrame)
