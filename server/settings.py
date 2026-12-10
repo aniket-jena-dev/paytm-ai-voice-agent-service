@@ -13,6 +13,14 @@ Rehearsal = Literal["digital_gold", "digital_silver", "mutual_funds", "unknown",
 MAX_SYSTEM_PROMPT_BYTES = 1024 * 1024
 MAX_AGENT_REQUEST_BYTES = MAX_SYSTEM_PROMPT_BYTES * 6 + 32 * 1024
 LANGUAGES = {"en-IN": "Indian English", "en-US": "US English", "hi-IN": "Hindi", "en-hi": "Indian English and Hindi"}
+CARTESIA_VOICES = {
+    "4459a9a5-69d6-4680-b970-e13dc51845b6": "Siya · Bright conversationalist",
+    "e6b71342-48f1-4c70-a13a-d197b176ff24": "Sana · Friendly concierge",
+    "6b02ffe5-e3cb-48c0-a023-c72f85953375": "Sneha · Empathetic voice",
+    "a81fccdc-5595-4dfc-ae76-4de6a515b8a2": "Meera · Bright companion",
+    "910fb75e-1d20-4840-ac63-ac6b26a71bdc": "Dev · Friendly host",
+    "4877b818-c7fe-4c89-b1cf-eadf8e23da72": "Rohan · Steady communicator",
+}
 
 
 class ContractModel(BaseModel):
@@ -127,5 +135,5 @@ class Settings:
             agent.stt.model == self.deepgram_model
             and (agent.language != "en-hi" or agent.stt.model in {"nova-3", "nova-3-general"})
             and agent.llm.model == self.gemini_model
-            and agent.tts.voice in {"default", self.cartesia_voice_id}
+            and (agent.tts.voice in {"default", self.cartesia_voice_id} or agent.tts.voice in CARTESIA_VOICES)
         )

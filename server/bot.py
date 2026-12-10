@@ -179,7 +179,8 @@ async def run_bot(
         ),
     )
     # The configured network can reach Cartesia HTTPS even when its WebSocket handshake stalls.
-    tts_settings = CartesiaTTSService.Settings(voice=settings.cartesia_voice_id, language=language)
+    voice_id = settings.cartesia_voice_id if agent.tts.voice == "default" else agent.tts.voice
+    tts_settings = CartesiaTTSService.Settings(voice=voice_id, language=language)
     if bilingual:
         tts_settings.model = "sonic-3.6"
         tts = RehearsalTTS(api_key=settings.cartesia_key, settings=tts_settings)

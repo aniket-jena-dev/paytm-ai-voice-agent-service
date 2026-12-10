@@ -77,6 +77,20 @@ class ContractTests(unittest.TestCase):
         unsupported["agent"]["llm"]["model"] = "model-from-a-different-service"
         self.assertEqual(self.client.post(SESSIONS, json=unsupported, headers=HEADERS).status_code, 422)
 
+    def test_only_advertised_and_configured_voices_are_accepted(self):
+        presets = self.client.get("/v1/test-presets", headers=HEADERS).json()
+        voices = presets["voices"]
+        self.assertGreaterEqual(len(voices), 2)
+        for voice_id in ["default", SETTINGS.cartesia_voice_id, *(voice["id"] for voice in voices)]:
+            data = payload()
+            data["agent"]["tts"]["voice"] = voice_id
+            self.assertEqual(self.client.post(SESSIONS, json=data, headers=HEADERS).status_code, 200)
+            self.assertEqual(self.client.delete(f"{SESSIONS}/{data['callId']}", headers=HEADERS).status_code, 204)
+
+        data = payload()
+        data["agent"]["tts"]["voice"] = str(uuid4())
+        self.assertEqual(self.client.post(SESSIONS, json=data, headers=HEADERS).status_code, 422)
+
     def test_large_prompt_without_a_first_message(self):
         data = payload()
         data["agent"].pop("firstMessage")
