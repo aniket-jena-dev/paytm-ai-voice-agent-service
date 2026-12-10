@@ -235,6 +235,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             ],
             "stt": {"provider": "deepgram", "model": settings.deepgram_model},
             "llm": {"provider": "gemini", "model": settings.gemini_model},
+            "llmModels": settings.gemini_models,
             "tts": {"provider": "cartesia", "voice": "default"},
             "voices": [{"id": voice_id, "label": label} for voice_id, label in CARTESIA_VOICES.items()],
         }

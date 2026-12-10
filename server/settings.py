@@ -13,6 +13,7 @@ Rehearsal = Literal["digital_gold", "digital_silver", "mutual_funds", "unknown",
 MAX_SYSTEM_PROMPT_BYTES = 1024 * 1024
 MAX_AGENT_REQUEST_BYTES = MAX_SYSTEM_PROMPT_BYTES * 6 + 32 * 1024
 LANGUAGES = {"en-IN": "Indian English", "en-US": "US English", "hi-IN": "Hindi", "en-hi": "Indian English and Hindi"}
+VERIFIED_GEMINI_MODELS = ("gemini-3.5-flash-lite", "gemini-3.6-flash")
 CARTESIA_VOICES = {
     "4459a9a5-69d6-4680-b970-e13dc51845b6": "Siya · Bright conversationalist",
     "e6b71342-48f1-4c70-a13a-d197b176ff24": "Sana · Friendly concierge",
@@ -130,10 +131,14 @@ class Settings:
     def callback(self) -> str:
         return f"{self.pai_origin}/api/voice/events"
 
+    @property
+    def gemini_models(self) -> tuple[str, ...]:
+        return tuple(dict.fromkeys((self.gemini_model, *VERIFIED_GEMINI_MODELS)))
+
     def supports(self, agent: Agent) -> bool:
         return (
             agent.stt.model == self.deepgram_model
             and (agent.language != "en-hi" or agent.stt.model in {"nova-3", "nova-3-general"})
-            and agent.llm.model == self.gemini_model
+            and agent.llm.model in self.gemini_models
             and (agent.tts.voice in {"default", self.cartesia_voice_id} or agent.tts.voice in CARTESIA_VOICES)
         )

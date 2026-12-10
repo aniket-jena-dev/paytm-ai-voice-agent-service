@@ -78,6 +78,16 @@ class ContractTests(unittest.TestCase):
         unsupported["agent"]["llm"]["model"] = "model-from-a-different-service"
         self.assertEqual(self.client.post(SESSIONS, json=unsupported, headers=HEADERS).status_code, 422)
 
+    def test_advertised_gemini_models_can_provision(self):
+        presets = self.client.get("/v1/test-presets", headers=HEADERS).json()
+        self.assertEqual(presets["llmModels"][0], presets["llm"]["model"])
+        self.assertIn("gemini-3.6-flash", presets["llmModels"])
+        for model in presets["llmModels"]:
+            data = payload()
+            data["agent"]["llm"]["model"] = model
+            self.assertEqual(self.client.post(SESSIONS, json=data, headers=HEADERS).status_code, 200)
+            self.assertEqual(self.client.delete(f"{SESSIONS}/{data['callId']}", headers=HEADERS).status_code, 204)
+
     def test_only_advertised_and_configured_voices_are_accepted(self):
         presets = self.client.get("/v1/test-presets", headers=HEADERS).json()
         voices = presets["voices"]
