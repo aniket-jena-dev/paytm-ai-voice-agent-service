@@ -17,11 +17,12 @@ from pipecat.frames.frames import (
     TTSAudioRawFrame,
     TTSUpdateSettingsFrame,
 )
-from pipecat.processors.frame_processor import FrameDirection
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.services.deepgram.stt import DeepgramSTTService
 from pipecat.transcriptions.language import Language
+from pipecat.utils.errors import ErrorCategory
 
-from bot import BilingualSpeech, RehearsalTTS
+from bot import BilingualSpeech, RehearsalTTS, provider_error_ends_call
 from service import Session, Sessions, create_app
 from settings import Provision, Settings
 
@@ -157,6 +158,13 @@ class ContractTests(unittest.TestCase):
 
 
 class BilingualTests(unittest.IsolatedAsyncioTestCase):
+    async def test_recoverable_provider_error_keeps_call_open(self):
+        provider = FrameProcessor()
+        frame = ErrorFrame("Provider connection timed out", processor=provider, category=ErrorCategory.CONNECTIVITY)
+        self.assertFalse(provider_error_ends_call(frame))
+        await provider.set_usable(False)
+        self.assertTrue(provider_error_ends_call(frame))
+
     async def test_http_synthesis_retries_only_transient_errors(self):
         service = RehearsalTTS(api_key="fixture", settings=RehearsalTTS.Settings(voice="fixture"))
         try:
@@ -179,6 +187,8 @@ class BilingualTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(frames), 1)
                 self.assertIsInstance(frames[0], expected)
                 self.assertEqual(attempts, 2 if expected is TTSAudioRawFrame else 1)
+                if isinstance(frames[0], ErrorFrame):
+                    self.assertEqual(frames[0].category, ErrorCategory.AUTHENTICATION)
         finally:
             await service.http.close()
 

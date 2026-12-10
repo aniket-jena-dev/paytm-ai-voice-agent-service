@@ -6,6 +6,7 @@
 
 """Create an isolated Pipecat cascade from a saved PAI agent draft."""
 
+import re
 from asyncio import Event, TaskGroup
 from collections.abc import AsyncGenerator, Callable
 from contextlib import aclosing
@@ -41,6 +42,7 @@ from pipecat.turns.user_stop.speech_timeout_user_turn_stop_strategy import (
     SpeechTimeoutUserTurnStopStrategy,
 )
 from pipecat.turns.user_turn_strategies import UserTurnStrategies
+from pipecat.utils.errors import ErrorCategory, classify_http_status_code
 from pipecat.workers.runner import WorkerRunner
 
 from settings import LANGUAGES, Agent, LanguageCode, Rehearsal, Settings
@@ -66,7 +68,7 @@ class RehearsalTTS(CartesiaHttpTTSService):
 
     def __init__(self, *, api_key: str, settings: CartesiaHttpTTSService.Settings):
         self.http = aiohttp.ClientSession(
-            timeout=aiohttp.ClientTimeout(total=4),
+            timeout=aiohttp.ClientTimeout(total=12, sock_connect=4, sock_read=8),
             connector=aiohttp.TCPConnector(family=AF_INET),
         )
         super().__init__(
@@ -83,10 +85,14 @@ class RehearsalTTS(CartesiaHttpTTSService):
         for attempt in range(2):
             async with aclosing(super().run_tts(text, context_id)) as synthesis:
                 async for frame in synthesis:
-                    if attempt == 0 and isinstance(frame, ErrorFrame) and frame.error.startswith(
-                        ("Unknown error occurred:", "Cartesia API error (status 5"),
-                    ):
-                        break
+                    if isinstance(frame, ErrorFrame):
+                        status = re.match(r"Cartesia API error \(status (\d{3})\)", frame.error)
+                        if status:
+                            frame.category = classify_http_status_code(int(status[1]))
+                        elif frame.error.startswith("Unknown error occurred:"):
+                            frame.category = ErrorCategory.CONNECTIVITY
+                        if attempt == 0 and frame.category in {ErrorCategory.CONNECTIVITY, ErrorCategory.SERVER}:
+                            break
                     yield frame
                 else:
                     return
@@ -116,6 +122,14 @@ class BilingualSpeech(FrameProcessor):
                             delta=CartesiaTTSService.Settings(language=language),
                         ), direction)
         await self.push_frame(frame, direction)
+
+
+def provider_error_ends_call(frame: ErrorFrame) -> bool:
+    return (
+        frame.fatal
+        or frame.category == ErrorCategory.QUOTA
+        or (frame.processor is not None and not frame.processor.is_usable)
+    )
 
 
 def campaign_model(
@@ -207,6 +221,11 @@ async def run_bot(
     )
     runner = WorkerRunner(handle_sigint=False, handle_sigterm=False)
     await runner.add_workers(worker)
+    stages: dict[FrameProcessor, str] = {
+        stt: "Deepgram speech recognition",
+        llm: "Gemini response generation",
+        tts: "Cartesia speech synthesis",
+    }
 
     @transport.event_handler("on_client_connected")
     async def on_client_connected(_transport, _client):
@@ -224,14 +243,11 @@ async def run_bot(
     @worker.event_handler("on_pipeline_error")
     async def on_pipeline_error(_worker, frame: ErrorFrame):
         # Record the failing stage without forwarding provider errors or prompt data.
-        if frame.processor is stt:
-            finish("Deepgram speech recognition failed")
-        elif frame.processor is llm:
-            finish("Gemini response generation failed")
-        elif frame.processor is tts:
-            finish("Cartesia speech synthesis failed")
-        else:
+        stage = stages.get(frame.processor) if frame.processor is not None else None
+        if stage is None:
             finish("Voice pipeline failed")
+        elif provider_error_ends_call(frame):
+            finish(f"{stage} failed")
 
     async def watch_stop():
         await stop.wait()
