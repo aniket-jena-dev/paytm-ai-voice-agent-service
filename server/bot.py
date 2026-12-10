@@ -7,8 +7,11 @@
 """Create an isolated Pipecat cascade from a saved PAI agent draft."""
 
 from asyncio import Event, TaskGroup
-from collections.abc import Callable
+from collections.abc import AsyncGenerator, Callable
+from contextlib import aclosing
+from socket import AF_INET
 
+import aiohttp
 from pipecat.audio.vad.silero import SileroVADAnalyzer
 from pipecat.frames.frames import (
     ErrorFrame,
@@ -34,6 +37,10 @@ from pipecat.transcriptions.language import Language
 from pipecat.transports.base_transport import TransportParams
 from pipecat.transports.smallwebrtc.connection import SmallWebRTCConnection
 from pipecat.transports.smallwebrtc.transport import SmallWebRTCTransport
+from pipecat.turns.user_stop.speech_timeout_user_turn_stop_strategy import (
+    SpeechTimeoutUserTurnStopStrategy,
+)
+from pipecat.turns.user_turn_strategies import UserTurnStrategies
 from pipecat.workers.runner import WorkerRunner
 
 from settings import LANGUAGES, Agent, Rehearsal, Settings
@@ -53,6 +60,36 @@ REHEARSALS = {
     "unknown": "No product interest was recorded.",
     "hindi_gold": "Recorded product interest: digital gold.",
 }
+
+class RehearsalTTS(CartesiaHttpTTSService):
+    """Retry one transient HTTP synthesis failure before playing any audio."""
+
+    def __init__(self, *, api_key: str, settings: CartesiaHttpTTSService.Settings):
+        self.http = aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=4),
+            connector=aiohttp.TCPConnector(family=AF_INET),
+        )
+        super().__init__(
+            api_key=api_key, settings=settings, aiohttp_session=self.http, stop_frame_timeout_s=10,
+        )
+
+    async def cleanup(self):
+        try:
+            await super().cleanup()
+        finally:
+            await self.http.close()
+
+    async def run_tts(self, text: str, context_id: str) -> AsyncGenerator[Frame | None, None]:
+        for attempt in range(2):
+            async with aclosing(super().run_tts(text, context_id)) as synthesis:
+                async for frame in synthesis:
+                    if attempt == 0 and isinstance(frame, ErrorFrame) and frame.error.startswith(
+                        ("Unknown error occurred:", "Cartesia API error (status 5"),
+                    ):
+                        break
+                    yield frame
+                else:
+                    return
 
 
 class BilingualSpeech(FrameProcessor):
@@ -106,11 +143,12 @@ async def run_bot(
         ),
     )
     # The configured network can reach Cartesia HTTPS even when its WebSocket handshake stalls.
-    tts_service = CartesiaHttpTTSService if bilingual else CartesiaTTSService
     tts_settings = CartesiaTTSService.Settings(voice=settings.cartesia_voice_id, language=language)
     if bilingual:
         tts_settings.model = "sonic-3.6"
-    tts = tts_service(api_key=settings.cartesia_key, settings=tts_settings)
+        tts = RehearsalTTS(api_key=settings.cartesia_key, settings=tts_settings)
+    else:
+        tts = CartesiaTTSService(api_key=settings.cartesia_key, settings=tts_settings)
     language_instruction = f"Speak in {LANGUAGES[agent.language]}."
     if bilingual:
         opening = "Hindi" if language == Language.HI_IN else "Indian English"
@@ -136,9 +174,16 @@ async def run_bot(
             max_tokens=1024,
         ),
     )
+    # Let a code-switched question finish before replying to an early transcript fragment.
+    turn_strategies = UserTurnStrategies(
+        stop=[SpeechTimeoutUserTurnStopStrategy(user_speech_timeout=0.75)],
+    ) if bilingual else None
     user, assistant = LLMContextAggregatorPair(
         LLMContext([{"role": "user", "content": "Hello?"}] if rehearsal else []),
-        user_params=LLMUserAggregatorParams(vad_analyzer=SileroVADAnalyzer()),
+        user_params=LLMUserAggregatorParams(
+            vad_analyzer=SileroVADAnalyzer(),
+            user_turn_strategies=turn_strategies,
+        ),
     )
     speech_processors = [BilingualSpeech(language)] if bilingual else []
     worker = PipelineWorker(

@@ -10,12 +10,18 @@ from uuid import uuid4
 import httpx
 from aiortc import AudioStreamTrack, RTCPeerConnection, RTCSessionDescription
 from fastapi.testclient import TestClient
-from pipecat.frames.frames import LLMFullResponseStartFrame, LLMTextFrame, TTSUpdateSettingsFrame
+from pipecat.frames.frames import (
+    ErrorFrame,
+    LLMFullResponseStartFrame,
+    LLMTextFrame,
+    TTSAudioRawFrame,
+    TTSUpdateSettingsFrame,
+)
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.deepgram.stt import DeepgramSTTService
 from pipecat.transcriptions.language import Language
 
-from bot import BilingualSpeech
+from bot import BilingualSpeech, RehearsalTTS
 from service import Session, Sessions, create_app
 from settings import Provision, Settings
 
@@ -137,6 +143,31 @@ class ContractTests(unittest.TestCase):
 
 
 class BilingualTests(unittest.IsolatedAsyncioTestCase):
+    async def test_http_synthesis_retries_only_transient_errors(self):
+        service = RehearsalTTS(api_key="fixture", settings=RehearsalTTS.Settings(voice="fixture"))
+        try:
+            for message, expected in [
+                ("Unknown error occurred: ", TTSAudioRawFrame),
+                ("Cartesia API error (status 401): unauthorized", ErrorFrame),
+            ]:
+                attempts = 0
+
+                async def synthesize(_service, text, context_id):
+                    nonlocal attempts
+                    attempts += 1
+                    if attempts == 1:
+                        yield ErrorFrame(error=message)
+                    else:
+                        yield TTSAudioRawFrame(b"\x00\x00", 24000, 1)
+
+                with patch("bot.CartesiaHttpTTSService.run_tts", synthesize):
+                    frames = [frame async for frame in service.run_tts("Hello", "fixture")]
+                self.assertEqual(len(frames), 1)
+                self.assertIsInstance(frames[0], expected)
+                self.assertEqual(attempts, 2 if expected is TTSAudioRawFrame else 1)
+        finally:
+            await service.http.close()
+
     async def test_tts_switch_is_queued_before_speech(self):
         processor = BilingualSpeech(Language.EN_IN)
         with patch.object(processor, "push_frame", new_callable=AsyncMock) as push:
