@@ -154,6 +154,7 @@ class Sessions:
                 await run_bot(
                     peer, session.provision.agent, self.settings, session.stop,
                     lambda: self.connected(session), on_finish,
+                    rehearsal=session.provision.rehearsal,
                 )
             if not session.terminal:
                 self.finish(session, "failed", "Voice pipeline stopped unexpectedly")
@@ -228,7 +229,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         response.headers["cache-control"] = "no-store"
         return {
             "version": 1,
-            "languages": list(LANGUAGES),
+            "languages": [
+                language for language in LANGUAGES
+                if language != "en-hi" or settings.deepgram_model in {"nova-3", "nova-3-general"}
+            ],
             "stt": {"provider": "deepgram", "model": settings.deepgram_model},
             "llm": {"provider": "gemini", "model": settings.gemini_model},
             "tts": {"provider": "cartesia", "voice": "default"},

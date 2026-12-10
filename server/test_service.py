@@ -10,7 +10,12 @@ from uuid import uuid4
 import httpx
 from aiortc import AudioStreamTrack, RTCPeerConnection, RTCSessionDescription
 from fastapi.testclient import TestClient
+from pipecat.frames.frames import LLMFullResponseStartFrame, LLMTextFrame, TTSUpdateSettingsFrame
+from pipecat.processors.frame_processor import FrameDirection
+from pipecat.services.deepgram.stt import DeepgramSTTService
+from pipecat.transcriptions.language import Language
 
+from bot import BilingualSpeech
 from service import Session, Sessions, create_app
 from settings import Provision, Settings
 
@@ -120,7 +125,7 @@ class ContractTests(unittest.TestCase):
             finally:
                 await browser.close()
 
-        async def stub_pipeline(peer, _agent, _settings, stop, connected, _finish):
+        async def stub_pipeline(peer, _agent, _settings, stop, connected, _finish, *, rehearsal=None):
             @peer.event_handler("connected")
             async def on_connected(_peer):
                 connected()
@@ -129,6 +134,29 @@ class ContractTests(unittest.TestCase):
 
         with patch("service.run_bot", stub_pipeline):
             asyncio.run(negotiate())
+
+
+class BilingualTests(unittest.IsolatedAsyncioTestCase):
+    async def test_tts_switch_is_queued_before_speech(self):
+        processor = BilingualSpeech(Language.EN_IN)
+        with patch.object(processor, "push_frame", new_callable=AsyncMock) as push:
+            for phrase in ("हाँ, SIP समझाती हूँ।", "Of course. A SIP is recurring."):
+                await processor.process_frame(LLMFullResponseStartFrame(), FrameDirection.DOWNSTREAM)
+                await processor.process_frame(LLMTextFrame(phrase), FrameDirection.DOWNSTREAM)
+            sent = [call.args[0] for call in push.await_args_list]
+        self.assertEqual(
+            [frame.delta.language for frame in sent if isinstance(frame, TTSUpdateSettingsFrame)],
+            [Language.HI_IN, Language.EN_IN],
+        )
+        self.assertIsInstance(sent[1], TTSUpdateSettingsFrame)
+        self.assertIsInstance(sent[2], LLMTextFrame)
+        self.assertIsInstance(sent[4], TTSUpdateSettingsFrame)
+        self.assertIsInstance(sent[5], LLMTextFrame)
+
+    def test_provider_receives_multilingual_language(self):
+        stt = DeepgramSTTService(api_key="fixture",
+                                 settings=DeepgramSTTService.Settings(model="nova-3", language="multi"))
+        self.assertEqual(stt._build_connect_kwargs()["language"], "multi")
 
 
 class CallbackTests(unittest.IsolatedAsyncioTestCase):

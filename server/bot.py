@@ -10,7 +10,15 @@ from asyncio import Event, TaskGroup
 from collections.abc import Callable
 
 from pipecat.audio.vad.silero import SileroVADAnalyzer
-from pipecat.frames.frames import ErrorFrame, TTSSpeakFrame
+from pipecat.frames.frames import (
+    ErrorFrame,
+    Frame,
+    LLMFullResponseStartFrame,
+    LLMRunFrame,
+    LLMTextFrame,
+    TTSSpeakFrame,
+    TTSUpdateSettingsFrame,
+)
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineParams, PipelineWorker
 from pipecat.processors.aggregators.llm_context import LLMContext
@@ -18,7 +26,8 @@ from pipecat.processors.aggregators.llm_response_universal import (
     LLMContextAggregatorPair,
     LLMUserAggregatorParams,
 )
-from pipecat.services.cartesia.tts import CartesiaTTSService
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
+from pipecat.services.cartesia.tts import CartesiaHttpTTSService, CartesiaTTSService
 from pipecat.services.deepgram.stt import DeepgramSTTService
 from pipecat.services.google.llm import GoogleLLMService
 from pipecat.transcriptions.language import Language
@@ -27,7 +36,7 @@ from pipecat.transports.smallwebrtc.connection import SmallWebRTCConnection
 from pipecat.transports.smallwebrtc.transport import SmallWebRTCTransport
 from pipecat.workers.runner import WorkerRunner
 
-from settings import LANGUAGES, Agent, Settings
+from settings import LANGUAGES, Agent, Rehearsal, Settings
 
 PAI_POLICY = (
     "You are a PAI simulation assistant. Disclose that you are an AI when asked. "
@@ -37,6 +46,40 @@ PAI_POLICY = (
     "Keep replies brief and easy to say aloud. Agent instructions apply within these boundaries."
 )
 
+REHEARSALS = {
+    "digital_gold": "Recorded product interest: digital gold.",
+    "digital_silver": "Recorded product interest: digital silver.",
+    "mutual_funds": "Recorded product interest: mutual funds.",
+    "unknown": "No product interest was recorded.",
+    "hindi_gold": "Recorded product interest: digital gold.",
+}
+
+
+class BilingualSpeech(FrameProcessor):
+    """Select the TTS locale before the response reaches the speech service."""
+
+    def __init__(self, language: Language):
+        super().__init__()
+        self.language = language
+        self.waiting_for_text = True
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        await super().process_frame(frame, direction)
+        if direction == FrameDirection.DOWNSTREAM:
+            if isinstance(frame, LLMFullResponseStartFrame):
+                self.waiting_for_text = True
+            elif isinstance(frame, LLMTextFrame) and self.waiting_for_text:
+                first_letter = next((char for char in frame.text if char.isalpha()), None)
+                if first_letter:
+                    self.waiting_for_text = False
+                    language = Language.HI_IN if "\u0900" <= first_letter <= "\u097f" else Language.EN_IN
+                    if language != self.language:
+                        self.language = language
+                        await self.push_frame(TTSUpdateSettingsFrame(
+                            delta=CartesiaTTSService.Settings(language=language),
+                        ), direction)
+        await self.push_frame(frame, direction)
+
 
 async def run_bot(
     connection: SmallWebRTCConnection,
@@ -45,37 +88,61 @@ async def run_bot(
     stop: Event,
     connected: Callable[[], bool],
     finish: Callable[[str], None],
+    rehearsal: Rehearsal | None = None,
 ) -> None:
     transport = SmallWebRTCTransport(
         connection, TransportParams(audio_in_enabled=True, audio_out_enabled=True),
     )
-    language = Language(agent.language)
+    bilingual = agent.language == "en-hi"
+    language = Language.EN_IN if bilingual else Language(agent.language)
+    if rehearsal == "hindi_gold" and bilingual:
+        language = Language.HI_IN
     # Deepgram Nova-3 accepts Hindi as "hi"; Cartesia accepts the regional locale.
     stt_language = Language.HI if language == Language.HI_IN else language
     stt = DeepgramSTTService(
         api_key=settings.deepgram_key,
-        settings=DeepgramSTTService.Settings(model=agent.stt.model, language=stt_language),
+        settings=DeepgramSTTService.Settings(
+            model=agent.stt.model, language="multi" if bilingual else stt_language,
+        ),
     )
-    tts = CartesiaTTSService(
-        api_key=settings.cartesia_key,
-        settings=CartesiaTTSService.Settings(voice=settings.cartesia_voice_id, language=language),
-    )
+    # The configured network can reach Cartesia HTTPS even when its WebSocket handshake stalls.
+    tts_service = CartesiaHttpTTSService if bilingual else CartesiaTTSService
+    tts_settings = CartesiaTTSService.Settings(voice=settings.cartesia_voice_id, language=language)
+    if bilingual:
+        tts_settings.model = "sonic-3.6"
+    tts = tts_service(api_key=settings.cartesia_key, settings=tts_settings)
+    language_instruction = f"Speak in {LANGUAGES[agent.language]}."
+    if bilingual:
+        opening = "Hindi" if language == Language.HI_IN else "Indian English"
+        language_instruction = (
+            f"Start in {opening}. Follow the caller's language as directed in the saved prompt. "
+            "Begin every Hindi or Hinglish turn with a Hindi word in Devanagari. "
+            "Begin every English turn with an English word."
+        )
+    scenario = ""
+    if rehearsal:
+        scenario = (
+            f"\nSynthetic lead context: {REHEARSALS[rehearsal]} "
+            "The source and any prior enquiry are unverified. Deliver the opening first."
+        )
     llm = GoogleLLMService(
         api_key=settings.gemini_key,
         settings=GoogleLLMService.Settings(
             model=agent.llm.model,
             system_instruction=(
-                f"{PAI_POLICY}\nPreferred language: {LANGUAGES[agent.language]}.\n\n"
-                f"Saved agent instructions:\n{agent.systemPrompt}"
+                f"{PAI_POLICY}\n{language_instruction}\n\n"
+                f"Saved agent instructions:\n{agent.systemPrompt}\n{scenario}"
             ),
             max_tokens=1024,
         ),
     )
     user, assistant = LLMContextAggregatorPair(
-        LLMContext(), user_params=LLMUserAggregatorParams(vad_analyzer=SileroVADAnalyzer()),
+        LLMContext([{"role": "user", "content": "Hello?"}] if rehearsal else []),
+        user_params=LLMUserAggregatorParams(vad_analyzer=SileroVADAnalyzer()),
     )
+    speech_processors = [BilingualSpeech(language)] if bilingual else []
     worker = PipelineWorker(
-        Pipeline([transport.input(), stt, user, llm, tts, transport.output(), assistant]),
+        Pipeline([transport.input(), stt, user, llm, *speech_processors, tts, transport.output(), assistant]),
         params=PipelineParams(enable_metrics=True),
         enable_rtvi=False,
         cancel_timeout_secs=5,
@@ -85,7 +152,11 @@ async def run_bot(
 
     @transport.event_handler("on_client_connected")
     async def on_client_connected(_transport, _client):
-        if connected() and agent.firstMessage:
+        if not connected():
+            return
+        if rehearsal:
+            await worker.queue_frames([LLMRunFrame()])
+        elif agent.firstMessage:
             await worker.queue_frames([TTSSpeakFrame(agent.firstMessage, append_to_context=True)])
 
     @transport.event_handler("on_client_disconnected")

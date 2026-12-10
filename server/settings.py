@@ -8,10 +8,11 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, StringConstraints, field_validator
 
 Preset = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}$")]
-LanguageCode = Literal["en-IN", "en-US", "hi-IN"]
+LanguageCode = Literal["en-IN", "en-US", "hi-IN", "en-hi"]
+Rehearsal = Literal["digital_gold", "digital_silver", "mutual_funds", "unknown", "hindi_gold"]
 MAX_SYSTEM_PROMPT_BYTES = 1024 * 1024
 MAX_AGENT_REQUEST_BYTES = MAX_SYSTEM_PROMPT_BYTES * 6 + 32 * 1024
-LANGUAGES = {"en-IN": "Indian English", "en-US": "US English", "hi-IN": "Hindi"}
+LANGUAGES = {"en-IN": "Indian English", "en-US": "US English", "hi-IN": "Hindi", "en-hi": "Indian English and Hindi"}
 
 
 class ContractModel(BaseModel):
@@ -55,6 +56,7 @@ class Provision(ContractModel):
     callId: UUID
     agent: Agent
     eventUrl: Annotated[str, StringConstraints(max_length=512)]
+    rehearsal: Rehearsal | None = None
 
 
 class Offer(ContractModel):
@@ -123,6 +125,7 @@ class Settings:
     def supports(self, agent: Agent) -> bool:
         return (
             agent.stt.model == self.deepgram_model
+            and (agent.language != "en-hi" or agent.stt.model in {"nova-3", "nova-3-general"})
             and agent.llm.model == self.gemini_model
             and agent.tts.voice in {"default", self.cartesia_voice_id}
         )
