@@ -222,6 +222,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_headers=["Authorization", "Content-Type"],
     )
 
+    @app.get("/api/health")
     @app.get("/healthz")
     async def health():
         return {"status": "ok"}

@@ -81,7 +81,7 @@ class ContractTests(unittest.TestCase):
     def test_cloud_run_requires_a_relay_before_creating_test_sessions(self):
         with patch.dict("os.environ", {"K_SERVICE": "pai-voice-agent"}):
             with TestClient(create_app(SETTINGS)) as hosted:
-                self.assertEqual(hosted.get("/healthz").status_code, 200)
+                self.assertEqual(hosted.get("/api/health").status_code, 200)
                 response = hosted.post(SESSIONS, json=payload(), headers=HEADERS)
                 self.assertEqual(response.status_code, 503)
                 self.assertIn("TURN relay", response.json()["detail"])
