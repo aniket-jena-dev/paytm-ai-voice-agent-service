@@ -216,10 +216,12 @@ async def run_bot(
         ),
     )
     speech_processors = [BilingualSpeech(language)] if bilingual else []
-    audio_buffers = []
+    audio = None
     if capture is not None:
-        audio = AudioBufferProcessor(sample_rate=SAMPLE_RATE, num_channels=2, auto_start_recording=True)
-        audio_buffers.append(audio)
+        audio = AudioBufferProcessor(
+            sample_rate=SAMPLE_RATE, num_channels=2, buffer_size=SAMPLE_RATE * 2 * 5,
+            auto_start_recording=True,
+        )
 
         @audio.event_handler("on_audio_data")
         async def on_audio_data(_buffer, pcm, _sample_rate, _channels):
@@ -235,7 +237,7 @@ async def run_bot(
 
     worker = PipelineWorker(
         Pipeline([transport.input(), stt, user, llm, *speech_processors, tts, transport.output(),
-                  *audio_buffers, assistant]),
+                  *([audio] if audio is not None else []), assistant]),
         params=PipelineParams(enable_metrics=True),
         enable_rtvi=False,
         cancel_timeout_secs=5,
@@ -283,3 +285,7 @@ async def run_bot(
             await runner.run()
         finally:
             watcher.cancel()
+            if audio is not None:
+                # A provider can stall the pipeline's CancelFrame before it reaches the recorder.
+                await audio.stop_recording()
+                await audio.cleanup()
