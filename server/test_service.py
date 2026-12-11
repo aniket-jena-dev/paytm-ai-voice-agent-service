@@ -24,6 +24,7 @@ from pipecat.transcriptions.language import Language
 from pipecat.utils.errors import ErrorCategory
 
 from bot import BilingualSpeech, RehearsalTTS, provider_error_ends_call
+from recordings import CallCapture, recording_key
 from service import CLOUDFLARE_TLS_TURN, Session, Sessions, create_app
 from settings import Provision, Settings
 
@@ -78,6 +79,33 @@ class ContractTests(unittest.TestCase):
         unsupported = payload()
         unsupported["agent"]["llm"]["model"] = "model-from-a-different-service"
         self.assertEqual(self.client.post(SESSIONS, json=unsupported, headers=HEADERS).status_code, 422)
+
+    def test_recording_requires_storage_and_server_authentication(self):
+        call = self.client.post(SESSIONS, json={**payload(), "capture": True}, headers=HEADERS)
+        self.assertEqual(call.status_code, 503)
+        self.assertNotIn("recordings", self.client.get("/v1/test-presets", headers=HEADERS).json())
+        route = "/v1/test-recordings/" + str(uuid4())
+        self.assertEqual(self.client.get(route).status_code, 401)
+        self.assertEqual(self.client.get(route, headers=HEADERS).status_code, 404)
+
+        configured = replace(SETTINGS, recordings_bucket="private-test-recordings")
+        class PartialAudio(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b"RIFF"
+
+        with TestClient(create_app(configured)) as hosted:
+            self.assertTrue(hosted.get("/v1/test-presets", headers=HEADERS).json()["recordings"])
+            self.assertEqual(hosted.post(SESSIONS, json={**payload(), "capture": True}, headers=HEADERS).status_code, 200)
+            with patch("service.open_recording", new_callable=AsyncMock) as storage:
+                storage.return_value = httpx.Response(
+                    206, headers={"Content-Range": "bytes 0-3/256"}, stream=PartialAudio(),
+                )
+                result = hosted.get(route, headers={**HEADERS, "Range": "bytes=0-3"})
+                self.assertEqual(result.status_code, 206)
+                self.assertEqual(result.content, b"RIFF")
+                self.assertEqual(result.headers["Cache-Control"], "private, no-store")
+                assert storage.await_args is not None
+                self.assertEqual(storage.await_args.args[-1], "bytes=0-3")
 
     def test_cloud_run_requires_a_relay_before_creating_test_sessions(self):
         with patch.dict("os.environ", {"K_SERVICE": "pai-voice-agent"}):
@@ -187,7 +215,7 @@ class ContractTests(unittest.TestCase):
             finally:
                 await browser.close()
 
-        async def stub_pipeline(peer, _agent, _settings, stop, connected, _finish, *, rehearsal=None):
+        async def stub_pipeline(peer, _agent, _settings, stop, connected, _finish, *, rehearsal=None, capture=None):
             @peer.event_handler("connected")
             async def on_connected(_peer):
                 connected()
@@ -258,6 +286,31 @@ class BilingualTests(unittest.IsolatedAsyncioTestCase):
 
 
 class CallbackTests(unittest.IsolatedAsyncioTestCase):
+    async def test_artifacts_are_published_after_the_terminal_event(self):
+        events = []
+
+        def handler(request):
+            events.append(json.loads(request.content))
+            return httpx.Response(200)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            sessions = Sessions(SETTINGS, client)
+            session = Session(Provision.model_validate({**payload(), "capture": True}))
+            sessions.connected(session)
+            sessions.finish(session, "completed", "Operator ended the test")
+            capture = CallCapture()
+            capture.append_turn("caller", "Can you switch to English?")
+            capture.append_audio(b"\x00" * 8)
+            with patch("service.upload_recording", new_callable=AsyncMock) as upload:
+                await sessions.publish_artifacts(session, capture, "private-test-recordings")
+                assert session.delivery is not None
+                await session.delivery
+                assert upload.await_args is not None
+                self.assertTrue(upload.await_args.args[-1].startswith(b"RIFF"))
+            self.assertEqual([event["type"] for event in events], ["connected", "completed", "artifacts"])
+            self.assertEqual(events[-1]["recordingObjectKey"], recording_key(session.provision.callId))
+            self.assertEqual(events[-1]["transcript"][0]["speaker"], "caller")
+
     async def test_retry_signatures_and_terminal_state(self):
         attempts = []
 

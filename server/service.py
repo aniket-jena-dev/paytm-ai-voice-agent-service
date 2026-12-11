@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -17,11 +18,13 @@ import httpx
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from loguru import logger
 from pipecat.transports.smallwebrtc.connection import IceServer, SmallWebRTCConnection
 from pydantic import BaseModel, ValidationError
 
 from bot import run_bot
+from recordings import CallCapture, open_recording, recording_key, upload_recording
 from settings import CARTESIA_VOICES, LANGUAGES, MAX_AGENT_REQUEST_BYTES, Offer, Provision, Settings
 
 TOKEN_SECONDS = 120
@@ -30,7 +33,7 @@ MEDIA_SECONDS = 600
 RETAIN_SECONDS = 900
 MAX_ACTIVE = 4
 MAX_SESSIONS = 100
-EventKind = Literal["connected", "completed", "failed", "cancelled"]
+EventKind = Literal["connected", "completed", "failed", "cancelled", "artifacts"]
 CLOUDFLARE_TLS_TURN = "turns:turn.cloudflare.com:443?transport=tcp"
 
 
@@ -117,7 +120,8 @@ class Sessions:
         task.add_done_callback(self.tasks.discard)
         return task
 
-    def queue_event(self, session: Session, kind: EventKind, outcome: str | None = None):
+    def queue_event(self, session: Session, kind: EventKind, outcome: str | None = None,
+                    artifacts: dict[str, object] | None = None):
         event_id = uuid4()
         call_id = session.provision.callId
         data: dict[str, object] = {
@@ -128,6 +132,8 @@ class Sessions:
             data["outcome"] = outcome
             if session.started is not None:
                 data["durationSeconds"] = min(MEDIA_SECONDS, int(monotonic() - session.started))
+        if artifacts:
+            data.update(artifacts)
         body = json.dumps(data, separators=(",", ":")).encode()
         previous = session.delivery
 
@@ -172,12 +178,15 @@ class Sessions:
             completed = outcome == "Peer disconnected" and session.started is not None
             self.finish(session, "completed" if completed else "failed", outcome)
 
+        bucket = self.settings.recordings_bucket
+        capture = CallCapture() if session.provision.capture and bucket else None
         try:
             if not session.terminal:
                 await run_bot(
                     peer, session.provision.agent, self.settings, session.stop,
                     lambda: self.connected(session), on_finish,
                     rehearsal=session.provision.rehearsal,
+                    capture=capture,
                 )
             if not session.terminal:
                 self.finish(session, "failed", "Voice pipeline stopped unexpectedly")
@@ -186,6 +195,24 @@ class Sessions:
             self.finish(session, "failed", "Voice pipeline failed")
         finally:
             await peer.disconnect()
+            if capture is not None and bucket and session.started is not None:
+                await self.publish_artifacts(session, capture, bucket)
+
+    async def publish_artifacts(self, session: Session, capture: CallCapture, bucket: str):
+        artifacts: dict[str, object] = {}
+        if capture.turns:
+            artifacts["transcript"] = capture.turns
+        wav = capture.wav()
+        if wav:
+            key = recording_key(session.provision.callId)
+            try:
+                await upload_recording(self.client, bucket, key, wav)
+                artifacts["recordingObjectKey"] = key
+            except (httpx.HTTPError, ValueError, KeyError) as error:
+                logger.warning("Recording storage failed for {} ({})",
+                               session.provision.callId, type(error).__name__)
+        if artifacts:
+            self.queue_event(session, "artifacts", artifacts=artifacts)
 
     def expire(self, call_id: UUID, session: Session):
         if monotonic() < session.deadline:
@@ -265,6 +292,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "llmModels": settings.gemini_models,
             "tts": {"provider": "cartesia", "voice": "default"},
             "voices": [{"id": voice_id, "label": label} for voice_id, label in CARTESIA_VOICES.items()],
+            **({"recordings": True} if settings.recordings_bucket else {}),
         }
 
     @app.post("/v1/test-sessions")
@@ -278,6 +306,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(422, "Unrecognized callback URL")
         if not settings.supports(payload.agent):
             raise HTTPException(422, "Unsupported agent preset")
+        if payload.capture and not settings.recordings_bucket:
+            raise HTTPException(503, "Call recording storage is unavailable")
 
         sessions: Sessions = request.app.state.sessions
         session = sessions.records.get(payload.callId)
@@ -359,6 +389,39 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         sessions.spawn(sessions.run(session, peer))
         response.headers["cache-control"] = "no-store"
         return {"type": answer["type"], "sdp": answer["sdp"]}
+
+    @app.get("/v1/test-recordings/{call_id}")
+    async def get_recording(call_id: UUID, request: Request):
+        if not has_token(request, settings.token):
+            raise HTTPException(401, "Unauthorized")
+        if not settings.recordings_bucket:
+            raise HTTPException(404, "Recording unavailable")
+        byte_range = request.headers.get("range")
+        if byte_range and not re.fullmatch(r"bytes=(?:[0-9]{1,9}-[0-9]{0,9}|-[0-9]{1,9})", byte_range):
+            raise HTTPException(416, "Invalid byte range")
+        sessions: Sessions = request.app.state.sessions
+        try:
+            stream = await open_recording(sessions.client, settings.recordings_bucket,
+                                          recording_key(call_id), byte_range)
+        except (httpx.HTTPError, ValueError, KeyError) as error:
+            raise HTTPException(502, "Recording unavailable") from error
+        if stream.status_code not in (200, 206):
+            await stream.aclose()
+            status = stream.status_code if stream.status_code in (404, 416) else 502
+            return Response(status_code=status, headers={"Cache-Control": "private, no-store"})
+
+        async def content():
+            try:
+                async for chunk in stream.aiter_raw():
+                    yield chunk
+            finally:
+                await stream.aclose()
+
+        headers = {name: stream.headers[name] for name in ("content-length", "content-range")
+                   if name in stream.headers}
+        headers.update({"Cache-Control": "private, no-store", "Accept-Ranges": "bytes"})
+        return StreamingResponse(content(), status_code=stream.status_code,
+                                 media_type="audio/wav", headers=headers)
 
     @app.delete("/v1/test-sessions/{call_id}", status_code=204)
     async def end(call_id: UUID, request: Request):

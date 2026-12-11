@@ -66,6 +66,7 @@ class Provision(ContractModel):
     agent: Agent
     eventUrl: Annotated[str, StringConstraints(max_length=512)]
     rehearsal: Rehearsal | None = None
+    capture: bool = False
 
 
 class Offer(ContractModel):
@@ -112,6 +113,7 @@ class Settings:
     turn_credential: str | None = field(default=None, repr=False)
     cloudflare_turn_key_id: str | None = None
     cloudflare_turn_key_secret: str | None = field(default=None, repr=False)
+    recordings_bucket: str | None = None
 
     @classmethod
     def from_env(cls):
@@ -124,6 +126,9 @@ class Settings:
         turn_credential = os.getenv("TURN_CREDENTIAL", "").strip()
         cloudflare_key = os.getenv("CLOUDFLARE_TURN_KEY_ID", "").strip()
         cloudflare_secret = os.getenv("CLOUDFLARE_TURN_KEY_SECRET", "").strip()
+        recordings_bucket = os.getenv("GCS_CALL_RECORDINGS_BUCKET", "").strip()
+        if recordings_bucket and not re.fullmatch(r"[a-z0-9][a-z0-9_.-]{1,61}[a-z0-9]", recordings_bucket):
+            raise ValueError("Invalid call recordings bucket name")
         if any((turn_url, turn_username, turn_credential)) and not (
             all((turn_url, turn_username, turn_credential))
             and turn_url.startswith("turns:")
@@ -149,6 +154,7 @@ class Settings:
             turn_credential=turn_credential or None,
             cloudflare_turn_key_id=cloudflare_key or None,
             cloudflare_turn_key_secret=cloudflare_secret or None,
+            recordings_bucket=recordings_bucket or None,
         )
 
     @property

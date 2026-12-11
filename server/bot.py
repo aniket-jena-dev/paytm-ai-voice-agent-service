@@ -30,6 +30,7 @@ from pipecat.processors.aggregators.llm_response_universal import (
     LLMContextAggregatorPair,
     LLMUserAggregatorParams,
 )
+from pipecat.processors.audio.audio_buffer_processor import AudioBufferProcessor
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.services.cartesia.tts import CartesiaHttpTTSService, CartesiaTTSService
 from pipecat.services.deepgram.stt import DeepgramSTTService
@@ -45,6 +46,7 @@ from pipecat.turns.user_turn_strategies import UserTurnStrategies
 from pipecat.utils.errors import ErrorCategory, classify_http_status_code
 from pipecat.workers.runner import WorkerRunner
 
+from recordings import SAMPLE_RATE, CallCapture
 from settings import LANGUAGES, Agent, LanguageCode, Rehearsal, Settings
 
 PAI_POLICY = (
@@ -176,6 +178,7 @@ async def run_bot(
     connected: Callable[[], bool],
     finish: Callable[[str], None],
     rehearsal: Rehearsal | None = None,
+    capture: CallCapture | None = None,
 ) -> None:
     transport = SmallWebRTCTransport(
         connection, TransportParams(audio_in_enabled=True, audio_out_enabled=True),
@@ -213,8 +216,26 @@ async def run_bot(
         ),
     )
     speech_processors = [BilingualSpeech(language)] if bilingual else []
+    audio_buffers = []
+    if capture is not None:
+        audio = AudioBufferProcessor(sample_rate=SAMPLE_RATE, num_channels=2, auto_start_recording=True)
+        audio_buffers.append(audio)
+
+        @audio.event_handler("on_audio_data")
+        async def on_audio_data(_buffer, pcm, _sample_rate, _channels):
+            capture.append_audio(pcm)
+
+        @user.event_handler("on_user_turn_stopped")
+        async def on_user_turn_stopped(_aggregator, _strategy, message):
+            capture.append_turn("caller", message.content)
+
+        @assistant.event_handler("on_assistant_turn_stopped")
+        async def on_assistant_turn_stopped(_aggregator, message):
+            capture.append_turn("agent", message.content, message.interrupted)
+
     worker = PipelineWorker(
-        Pipeline([transport.input(), stt, user, llm, *speech_processors, tts, transport.output(), assistant]),
+        Pipeline([transport.input(), stt, user, llm, *speech_processors, tts, transport.output(),
+                  *audio_buffers, assistant]),
         params=PipelineParams(enable_metrics=True),
         enable_rtvi=False,
         cancel_timeout_secs=5,
