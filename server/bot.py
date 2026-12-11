@@ -7,9 +7,11 @@
 """Create an isolated Pipecat cascade from a saved PAI agent draft."""
 
 import re
+import wave
 from asyncio import Event, TaskGroup
 from collections.abc import AsyncGenerator, Callable
 from contextlib import aclosing
+from io import BytesIO
 from socket import AF_INET
 
 import aiohttp
@@ -20,6 +22,7 @@ from pipecat.frames.frames import (
     LLMFullResponseStartFrame,
     LLMRunFrame,
     LLMTextFrame,
+    TTSAudioRawFrame,
     TTSSpeakFrame,
     TTSUpdateSettingsFrame,
 )
@@ -35,6 +38,8 @@ from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.services.cartesia.tts import CartesiaHttpTTSService, CartesiaTTSService
 from pipecat.services.deepgram.stt import DeepgramSTTService
 from pipecat.services.google.llm import GoogleLLMService
+from pipecat.services.settings import TTSSettings
+from pipecat.services.tts_service import TTSService
 from pipecat.transcriptions.language import Language
 from pipecat.transports.base_transport import TransportParams
 from pipecat.transports.smallwebrtc.connection import SmallWebRTCConnection
@@ -47,7 +52,7 @@ from pipecat.utils.errors import ErrorCategory, classify_http_status_code
 from pipecat.workers.runner import WorkerRunner
 
 from recordings import SAMPLE_RATE, CallCapture
-from settings import LANGUAGES, Agent, LanguageCode, Rehearsal, Settings
+from settings import DEEPGRAM_VOICES, LANGUAGES, Agent, LanguageCode, Rehearsal, Settings
 
 PAI_POLICY = (
     "You are a PAI simulation assistant. Disclose that you are an AI when asked. "
@@ -100,13 +105,65 @@ class RehearsalTTS(CartesiaHttpTTSService):
                     return
 
 
+class DeepgramFluxTTS(TTSService):
+    """Synthesize short Pipecat speech segments using Deepgram's Flux Speak v2 API."""
+
+    request_timeout = 14
+
+    def __init__(self, api_key: str, voice: str):
+        super().__init__(
+            settings=TTSSettings(model="flux", voice=voice, language=None),
+            push_start_frame=True, push_stop_frames=True, stop_frame_timeout_s=self.request_timeout + 1,
+        )
+        self.api_key = api_key
+        self.http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=self.request_timeout, connect=5))
+
+    async def cleanup(self):
+        try:
+            await super().cleanup()
+        finally:
+            await self.http.close()
+
+    def can_generate_metrics(self) -> bool:
+        return True
+
+    async def run_tts(self, text: str, context_id: str) -> AsyncGenerator[Frame | None, None]:
+        try:
+            await self.start_ttfb_metrics()
+            async with self.http.post(
+                "https://api.deepgram.com/v2/speak",
+                headers={"Authorization": f"Token {self.api_key}"},
+                params={"model": str(self._settings.voice), "encoding": "linear16", "sample_rate": 24000},
+                json={"text": text},
+            ) as response:
+                if response.status != 200:
+                    category = classify_http_status_code(response.status)
+                    yield ErrorFrame("Deepgram speech synthesis failed", category=category,
+                                     fatal=category in {ErrorCategory.QUOTA, ErrorCategory.AUTHENTICATION})
+                    return
+                with wave.open(BytesIO(await response.read()), "rb") as wav:
+                    if wav.getnchannels() != 1 or wav.getsampwidth() != 2:
+                        raise ValueError("Unexpected audio format")
+                    samples = wav.readframes(wav.getnframes())
+                    rate = wav.getframerate()
+                if not samples:
+                    raise ValueError("Empty synthesis")
+                await self.stop_ttfb_metrics()
+                await self.start_tts_usage_metrics(text)
+                yield TTSAudioRawFrame(samples, rate, 1, context_id=context_id)
+        except (OSError, EOFError, wave.Error, ValueError, aiohttp.ClientError) as error:
+            yield ErrorFrame(f"Deepgram speech synthesis failed ({type(error).__name__})",
+                             category=ErrorCategory.CONNECTIVITY)
+
+
 class BilingualSpeech(FrameProcessor):
     """Select the TTS locale before the response reaches the speech service."""
 
-    def __init__(self, language: Language):
+    def __init__(self, language: Language, voices: tuple[str, str] | None = None):
         super().__init__()
         self.language = language
         self.waiting_for_text = True
+        self.voices = voices
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         await super().process_frame(frame, direction)
@@ -120,9 +177,11 @@ class BilingualSpeech(FrameProcessor):
                     language = Language.HI_IN if "\u0900" <= first_letter <= "\u097f" else Language.EN_IN
                     if language != self.language:
                         self.language = language
-                        await self.push_frame(TTSUpdateSettingsFrame(
-                            delta=CartesiaTTSService.Settings(language=language),
-                        ), direction)
+                        if self.voices is None:
+                            delta = CartesiaTTSService.Settings(language=language)
+                        else:
+                            delta = TTSSettings(voice=self.voices[0 if language == Language.HI_IN else 1])
+                        await self.push_frame(TTSUpdateSettingsFrame(delta=delta), direction)
         await self.push_frame(frame, direction)
 
 
@@ -195,14 +254,19 @@ async def run_bot(
             model=agent.stt.model, language="multi" if bilingual else stt_language,
         ),
     )
-    # The configured network can reach Cartesia HTTPS even when its WebSocket handshake stalls.
-    voice_id = settings.cartesia_voice_id if agent.tts.voice == "default" else agent.tts.voice
-    tts_settings = CartesiaTTSService.Settings(voice=voice_id, language=language)
-    if bilingual:
-        tts_settings.model = "sonic-3.6"
-        tts = RehearsalTTS(api_key=settings.cartesia_key, settings=tts_settings)
+    deepgram_voices = None
+    if agent.tts.provider == "deepgram":
+        _, hindi, english = DEEPGRAM_VOICES[agent.tts.voice]
+        deepgram_voices = (hindi, english)
+        tts: TTSService = DeepgramFluxTTS(settings.deepgram_key, hindi if language == Language.HI_IN else english)
     else:
-        tts = CartesiaTTSService(api_key=settings.cartesia_key, settings=tts_settings)
+        voice_id = settings.cartesia_voice_id if agent.tts.voice == "default" else agent.tts.voice
+        tts_settings = CartesiaTTSService.Settings(voice=voice_id, language=language)
+        if bilingual:
+            tts_settings.model = "sonic-3.6"
+            tts = RehearsalTTS(api_key=settings.cartesia_key, settings=tts_settings)
+        else:
+            tts = CartesiaTTSService(api_key=settings.cartesia_key, settings=tts_settings)
     llm = campaign_model(settings.gemini_key, agent.llm.model, agent.systemPrompt, agent.language, rehearsal)
     # Let a code-switched question finish before replying to an early transcript fragment.
     turn_strategies = UserTurnStrategies(
@@ -215,7 +279,7 @@ async def run_bot(
             user_turn_strategies=turn_strategies,
         ),
     )
-    speech_processors = [BilingualSpeech(language)] if bilingual else []
+    speech_processors = [BilingualSpeech(language, deepgram_voices)] if bilingual else []
     audio = None
     if capture is not None:
         audio = AudioBufferProcessor(
@@ -247,7 +311,7 @@ async def run_bot(
     stages: dict[FrameProcessor, str] = {
         stt: "Deepgram speech recognition",
         llm: "Gemini response generation",
-        tts: "Cartesia speech synthesis",
+        tts: f"{agent.tts.provider.title()} speech synthesis",
     }
 
     @transport.event_handler("on_client_connected")

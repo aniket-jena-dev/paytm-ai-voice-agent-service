@@ -25,7 +25,15 @@ from pydantic import BaseModel, ValidationError
 
 from bot import run_bot
 from recordings import CallCapture, open_recording, recording_key, upload_recording
-from settings import CARTESIA_VOICES, LANGUAGES, MAX_AGENT_REQUEST_BYTES, Offer, Provision, Settings
+from settings import (
+    CARTESIA_VOICES,
+    DEEPGRAM_VOICES,
+    LANGUAGES,
+    MAX_AGENT_REQUEST_BYTES,
+    Offer,
+    Provision,
+    Settings,
+)
 
 TOKEN_SECONDS = 120
 CONNECT_SECONDS = 30
@@ -292,6 +300,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "llmModels": settings.gemini_models,
             "tts": {"provider": "cartesia", "voice": "default"},
             "voices": [{"id": voice_id, "label": label} for voice_id, label in CARTESIA_VOICES.items()],
+            "ttsProviders": [{
+                "id": "deepgram", "label": "Deepgram Flux", "defaultVoice": next(iter(DEEPGRAM_VOICES)),
+                "voices": [{"id": voice, "label": profiles[0]} for voice, profiles in DEEPGRAM_VOICES.items()],
+            }],
             **({"recordings": True} if settings.recordings_bucket else {}),
         }
 

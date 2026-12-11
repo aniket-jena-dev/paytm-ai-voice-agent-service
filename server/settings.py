@@ -22,6 +22,10 @@ CARTESIA_VOICES = {
     "910fb75e-1d20-4840-ac63-ac6b26a71bdc": "Dev · Friendly host",
     "4877b818-c7fe-4c89-b1cf-eadf8e23da72": "Rohan · Steady communicator",
 }
+DEEPGRAM_VOICES = {
+    "anjali-sienna": ("Anjali / Sienna", "flux-anjali-hi", "flux-sienna-en"),
+    "jyoti-haley": ("Jyoti / Haley", "flux-jyoti-hi", "flux-haley-en"),
+}
 
 
 class ContractModel(BaseModel):
@@ -39,7 +43,7 @@ class LanguageModel(ContractModel):
 
 
 class TextToSpeech(ContractModel):
-    provider: Literal["cartesia"]
+    provider: Literal["cartesia", "deepgram"]
     voice: Preset
 
 
@@ -166,9 +170,13 @@ class Settings:
         return tuple(dict.fromkeys((self.gemini_model, *VERIFIED_GEMINI_MODELS)))
 
     def supports(self, agent: Agent) -> bool:
+        valid_voice = (
+            agent.tts.voice in DEEPGRAM_VOICES if agent.tts.provider == "deepgram"
+            else agent.tts.voice in {"default", self.cartesia_voice_id} or agent.tts.voice in CARTESIA_VOICES
+        )
         return (
             agent.stt.model == self.deepgram_model
             and (agent.language != "en-hi" or agent.stt.model in {"nova-3", "nova-3-general"})
             and agent.llm.model in self.gemini_models
-            and (agent.tts.voice in {"default", self.cartesia_voice_id} or agent.tts.voice in CARTESIA_VOICES)
+            and valid_voice
         )

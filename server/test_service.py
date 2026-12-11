@@ -80,6 +80,16 @@ class ContractTests(unittest.TestCase):
         unsupported["agent"]["llm"]["model"] = "model-from-a-different-service"
         self.assertEqual(self.client.post(SESSIONS, json=unsupported, headers=HEADERS).status_code, 422)
 
+    def test_deepgram_only_accepts_advertised_voice_pairs(self):
+        presets = self.client.get("/v1/test-presets", headers=HEADERS).json()
+        provider = next(entry for entry in presets["ttsProviders"] if entry["id"] == "deepgram")
+        config = payload()
+        config["agent"]["language"] = "en-hi"
+        config["agent"]["tts"] = {"provider": "deepgram", "voice": provider["defaultVoice"]}
+        self.assertEqual(self.client.post(SESSIONS, json=config, headers=HEADERS).status_code, 200)
+        config["agent"]["tts"]["voice"] = "default"
+        self.assertEqual(self.client.post(SESSIONS, json=config, headers=HEADERS).status_code, 422)
+
     def test_recording_requires_storage_and_server_authentication(self):
         call = self.client.post(SESSIONS, json={**payload(), "capture": True}, headers=HEADERS)
         self.assertEqual(call.status_code, 503)
@@ -283,6 +293,19 @@ class BilingualTests(unittest.IsolatedAsyncioTestCase):
         stt = DeepgramSTTService(api_key="fixture",
                                  settings=DeepgramSTTService.Settings(model="nova-3", language="multi"))
         self.assertEqual(stt._build_connect_kwargs()["language"], "multi")
+
+    async def test_deepgram_switches_voice_before_speech(self):
+        switch = BilingualSpeech(Language.EN_IN, ("flux-anjali-hi", "flux-sienna-en"))
+        with patch.object(switch, "push_frame", new_callable=AsyncMock) as push:
+            for phrase in ("हाँ, SIP समझाती हूँ।", "A SIP is recurring."):
+                await switch.process_frame(LLMFullResponseStartFrame(), FrameDirection.DOWNSTREAM)
+                await switch.process_frame(LLMTextFrame(phrase), FrameDirection.DOWNSTREAM)
+        sent = [call.args[0] for call in push.await_args_list]
+        models = [frame.delta.voice for frame in sent
+                  if isinstance(frame, TTSUpdateSettingsFrame) and frame.delta is not None]
+        self.assertEqual(models, ["flux-anjali-hi", "flux-sienna-en"])
+        self.assertIsInstance(sent[2], LLMTextFrame)
+        self.assertIsInstance(sent[5], LLMTextFrame)
 
 
 class CallbackTests(unittest.IsolatedAsyncioTestCase):
