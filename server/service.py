@@ -31,6 +31,7 @@ RETAIN_SECONDS = 900
 MAX_ACTIVE = 4
 MAX_SESSIONS = 100
 EventKind = Literal["connected", "completed", "failed", "cancelled"]
+CLOUDFLARE_TLS_TURN = "turns:turn.cloudflare.com:443?transport=tcp"
 
 
 def timestamp(now: datetime | None = None) -> str:
@@ -80,6 +81,7 @@ class Session:
     started: float | None = None
     terminal: bool = False
     delivery: asyncio.Task | None = None
+    relay: asyncio.Task[IceServer] | None = field(default=None, repr=False)
 
 
 class Sessions:
@@ -88,6 +90,26 @@ class Sessions:
         self.client = client
         self.records: dict[UUID, Session] = {}
         self.tasks: set[asyncio.Task] = set()
+
+    async def cloudflare_relay(self, key_id: str, key_secret: str) -> IceServer:
+        response = await self.client.post(
+            f"https://rtc.live.cloudflare.com/v1/turn/keys/{key_id}/credentials/generate-ice-servers",
+            headers={"Authorization": "Bearer " + key_secret},
+            json={"ttl": MEDIA_SECONDS + TOKEN_SECONDS + 180},
+        )
+        response.raise_for_status()
+        payload = response.json()
+        entries = payload.get("iceServers") if isinstance(payload, dict) else None
+        if isinstance(entries, list):
+            for entry in entries:
+                if not isinstance(entry, dict) or not isinstance(entry.get("urls"), list):
+                    continue
+                username, credential = entry.get("username"), entry.get("credential")
+                if (CLOUDFLARE_TLS_TURN in entry["urls"] and isinstance(username, str)
+                    and 0 < len(username) <= 256 and isinstance(credential, str)
+                    and 0 < len(credential) <= 2048):
+                    return IceServer(urls=CLOUDFLARE_TLS_TURN, username=username, credential=credential)
+        raise ValueError("Cloudflare did not issue TLS TURN credentials")
 
     def spawn(self, coroutine):
         task = asyncio.create_task(coroutine)
@@ -249,7 +271,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def provision(request: Request, response: Response):
         if not has_token(request, settings.token):
             raise HTTPException(401, "Unauthorized")
-        if relay_required and not ice_servers:
+        if relay_required and not (ice_servers or settings.cloudflare_turn_key_id):
             raise HTTPException(503, "Hosted browser audio requires a TURN relay")
         payload = await read_payload(request, Provision, MAX_AGENT_REQUEST_BYTES)
         if payload.eventUrl != settings.callback:
@@ -269,11 +291,29 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 raise HTTPException(503, "Voice test capacity reached")
             session = Session(payload)
             sessions.records[payload.callId] = session
+            if settings.cloudflare_turn_key_id and settings.cloudflare_turn_key_secret:
+                session.relay = sessions.spawn(
+                    sessions.cloudflare_relay(settings.cloudflare_turn_key_id, settings.cloudflare_turn_key_secret)
+                )
+
+        browser_ice = {}
+        if session.relay is not None:
+            try:
+                relay = await asyncio.shield(session.relay)
+            except (httpx.HTTPError, ValueError):
+                sessions.finish(session, "failed", "TLS TURN credentials unavailable")
+                raise HTTPException(503, "TLS TURN credentials unavailable") from None
+            if session.terminal:
+                raise HTTPException(409, "Test session already ended")
+            browser_ice = {"iceServers": [{
+                "urls": relay.urls, "username": relay.username, "credential": relay.credential,
+            }]}
 
         response.headers["cache-control"] = "no-store"
         return {
             "version": 1, "token": session.token, "expiresAt": timestamp(session.expires_at),
             "offerUrl": f"{settings.public_origin}/v1/test-sessions/{payload.callId}/offer",
+            **browser_ice,
         }
 
     @app.post("/v1/test-sessions/{call_id}/offer")
@@ -291,7 +331,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         session.offered = True
         session.deadline = monotonic() + CONNECT_SECONDS
-        peer = SmallWebRTCConnection(ice_servers=ice_servers, connection_timeout_secs=CONNECT_SECONDS)
+        call_ice_servers = [await session.relay] if session.relay is not None else ice_servers
+        peer = SmallWebRTCConnection(ice_servers=call_ice_servers, connection_timeout_secs=CONNECT_SECONDS)
         accepted = False
         try:
             lines = payload.sdp.splitlines()
@@ -303,7 +344,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             answer = peer.get_answer()
             if not answer or session.terminal:
                 raise ValueError("Session cannot connect")
-            if ice_servers and not any(" typ relay " in line for line in answer["sdp"].splitlines()):
+            if call_ice_servers and not any(" typ relay " in line for line in answer["sdp"].splitlines()):
                 raise ValueError("TURN relay did not allocate an audio candidate")
             accepted = True
         except asyncio.CancelledError:

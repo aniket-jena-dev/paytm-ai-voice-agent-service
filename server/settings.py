@@ -110,6 +110,8 @@ class Settings:
     turn_url: str | None = None
     turn_username: str | None = field(default=None, repr=False)
     turn_credential: str | None = field(default=None, repr=False)
+    cloudflare_turn_key_id: str | None = None
+    cloudflare_turn_key_secret: str | None = field(default=None, repr=False)
 
     @classmethod
     def from_env(cls):
@@ -120,11 +122,17 @@ class Settings:
         turn_url = os.getenv("TURN_URL", "").strip()
         turn_username = os.getenv("TURN_USERNAME", "").strip()
         turn_credential = os.getenv("TURN_CREDENTIAL", "").strip()
+        cloudflare_key = os.getenv("CLOUDFLARE_TURN_KEY_ID", "").strip()
+        cloudflare_secret = os.getenv("CLOUDFLARE_TURN_KEY_SECRET", "").strip()
         if any((turn_url, turn_username, turn_credential)) and not (
             all((turn_url, turn_username, turn_credential))
             and turn_url.startswith("turns:")
         ):
             raise ValueError("Configure a TLS TURN URL, username and credential together")
+        if (cloudflare_key or cloudflare_secret) and not (
+            re.fullmatch(r"[a-f0-9]{32}", cloudflare_key) and cloudflare_secret and not turn_url
+        ):
+            raise ValueError("Configure both Cloudflare TURN key values or use static TURN")
         return cls(
             public_origin=origin("VOICE_PUBLIC_ORIGIN"),
             pai_origin=origin("PAI_ORIGIN"),
@@ -139,6 +147,8 @@ class Settings:
             turn_url=turn_url or None,
             turn_username=turn_username or None,
             turn_credential=turn_credential or None,
+            cloudflare_turn_key_id=cloudflare_key or None,
+            cloudflare_turn_key_secret=cloudflare_secret or None,
         )
 
     @property

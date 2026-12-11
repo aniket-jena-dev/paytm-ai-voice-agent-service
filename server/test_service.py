@@ -3,6 +3,7 @@ import hashlib
 import hmac
 import json
 import unittest
+from dataclasses import replace
 from time import monotonic
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
@@ -23,7 +24,7 @@ from pipecat.transcriptions.language import Language
 from pipecat.utils.errors import ErrorCategory
 
 from bot import BilingualSpeech, RehearsalTTS, provider_error_ends_call
-from service import Session, Sessions, create_app
+from service import CLOUDFLARE_TLS_TURN, Session, Sessions, create_app
 from settings import Provision, Settings
 
 SETTINGS = Settings(
@@ -85,6 +86,28 @@ class ContractTests(unittest.TestCase):
                 response = hosted.post(SESSIONS, json=payload(), headers=HEADERS)
                 self.assertEqual(response.status_code, 503)
                 self.assertIn("TURN relay", response.json()["detail"])
+
+    def test_cloudflare_relay_issues_one_short_lived_tls_credential_per_session(self):
+        settings = replace(SETTINGS, cloudflare_turn_key_id="a" * 32, cloudflare_turn_key_secret="fixture-key")
+        tls = {"urls": [CLOUDFLARE_TLS_TURN], "username": "short-lived-user", "credential": "short-lived-password"}
+        self.callback.return_value = httpx.Response(
+            201, request=httpx.Request("POST", "https://rtc.live.cloudflare.com"), json={"iceServers": [tls]},
+        )
+        with patch.dict("os.environ", {"K_SERVICE": "pai-voice-agent"}):
+            with TestClient(create_app(settings)) as hosted:
+                body = payload()
+                self.assertEqual(hosted.post(SESSIONS, json=body).status_code, 401)
+                self.callback.assert_not_called()
+                first = hosted.post(SESSIONS, json=body, headers=HEADERS)
+                self.assertEqual(first.status_code, 200)
+                self.assertEqual(first.json()["iceServers"], [{**tls, "urls": CLOUDFLARE_TLS_TURN}])
+                self.assertNotIn("fixture-key", first.text)
+                self.assertEqual(hosted.post(SESSIONS, json=body, headers=HEADERS).json(), first.json())
+                self.callback.assert_awaited_once_with(
+                    "https://rtc.live.cloudflare.com/v1/turn/keys/" + "a" * 32 + "/credentials/generate-ice-servers",
+                    headers={"Authorization": "Bearer fixture-key"},
+                    json={"ttl": 900},
+                )
 
     def test_advertised_gemini_models_can_provision(self):
         presets = self.client.get("/v1/test-presets", headers=HEADERS).json()
