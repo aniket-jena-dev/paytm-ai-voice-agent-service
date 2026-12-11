@@ -78,6 +78,14 @@ class ContractTests(unittest.TestCase):
         unsupported["agent"]["llm"]["model"] = "model-from-a-different-service"
         self.assertEqual(self.client.post(SESSIONS, json=unsupported, headers=HEADERS).status_code, 422)
 
+    def test_cloud_run_requires_a_relay_before_creating_test_sessions(self):
+        with patch.dict("os.environ", {"K_SERVICE": "pai-voice-agent"}):
+            with TestClient(create_app(SETTINGS)) as hosted:
+                self.assertEqual(hosted.get("/healthz").status_code, 200)
+                response = hosted.post(SESSIONS, json=payload(), headers=HEADERS)
+                self.assertEqual(response.status_code, 503)
+                self.assertIn("TURN relay", response.json()["detail"])
+
     def test_advertised_gemini_models_can_provision(self):
         presets = self.client.get("/v1/test-presets", headers=HEADERS).json()
         self.assertEqual(presets["llmModels"][0], presets["llm"]["model"])

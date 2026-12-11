@@ -1,8 +1,9 @@
 FROM ghcr.io/astral-sh/uv:python3.13-bookworm-slim
 WORKDIR /app
-ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy
+ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy LOGURU_LEVEL=INFO PYTHONUNBUFFERED=1
 COPY pyproject.toml uv.lock ./
 RUN uv sync --locked --no-dev --no-install-project
 COPY bot.py service.py settings.py ./
-EXPOSE 7860
-CMD [".venv/bin/uvicorn", "service:create_app", "--factory", "--host", "0.0.0.0", "--port", "7860"]
+USER 65532:65532
+EXPOSE 8080
+CMD ["sh", "-c", "exec .venv/bin/uvicorn service:create_app --factory --host 0.0.0.0 --port \"${PORT:-8080}\""]

@@ -1,0 +1,21 @@
+steps:
+  - name: gcr.io/cloud-builders/docker
+    args: [build, -t, '${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPOSITORY}/${_SERVICE}:${BUILD_ID}', server]
+  - name: gcr.io/cloud-builders/docker
+    args: [push, '${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPOSITORY}/${_SERVICE}:${BUILD_ID}']
+  - name: gcr.io/google.com/cloudsdktool/google-cloud-cli:slim
+    args:
+      - gcloud
+      - run
+      - services
+      - update
+      - '${_SERVICE}'
+      - '--region=${_REGION}'
+      - '--image=${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPOSITORY}/${_SERVICE}:${BUILD_ID}'
+      - --quiet
+substitutions:
+  _REGION: asia-south1
+  _REPOSITORY: pai-voice
+  _SERVICE: pai-voice-agent
+options:
+  logging: CLOUD_LOGGING_ONLY

@@ -107,6 +107,9 @@ class Settings:
     cartesia_voice_id: str
     deepgram_model: str = "nova-3"
     gemini_model: str = "gemini-3.5-flash-lite"
+    turn_url: str | None = None
+    turn_username: str | None = field(default=None, repr=False)
+    turn_credential: str | None = field(default=None, repr=False)
 
     @classmethod
     def from_env(cls):
@@ -114,6 +117,14 @@ class Settings:
         secret = required("VOICE_WEBHOOK_SECRET")
         if min(len(token), len(secret)) < 32 or token == secret or not token.isascii():
             raise ValueError("Set distinct voice secrets of at least 32 characters")
+        turn_url = os.getenv("TURN_URL", "").strip()
+        turn_username = os.getenv("TURN_USERNAME", "").strip()
+        turn_credential = os.getenv("TURN_CREDENTIAL", "").strip()
+        if any((turn_url, turn_username, turn_credential)) and not (
+            all((turn_url, turn_username, turn_credential))
+            and turn_url.startswith("turns:")
+        ):
+            raise ValueError("Configure a TLS TURN URL, username and credential together")
         return cls(
             public_origin=origin("VOICE_PUBLIC_ORIGIN"),
             pai_origin=origin("PAI_ORIGIN"),
@@ -125,6 +136,9 @@ class Settings:
             cartesia_voice_id=str(UUID(required("CARTESIA_VOICE_ID"))),
             deepgram_model=os.getenv("DEEPGRAM_MODEL", "nova-3"),
             gemini_model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite"),
+            turn_url=turn_url or None,
+            turn_username=turn_username or None,
+            turn_credential=turn_credential or None,
         )
 
     @property

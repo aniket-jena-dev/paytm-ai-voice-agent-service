@@ -1,0 +1,7 @@
+.git
+.gcloudignore
+server/.env
+server/.env.*
+server/.venv*
+**/__pycache__
+**/*.log

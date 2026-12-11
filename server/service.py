@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import hmac
 import json
+import os
 import secrets
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -17,7 +18,7 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from loguru import logger
-from pipecat.transports.smallwebrtc.connection import SmallWebRTCConnection
+from pipecat.transports.smallwebrtc.connection import IceServer, SmallWebRTCConnection
 from pydantic import BaseModel, ValidationError
 
 from bot import run_bot
@@ -192,6 +193,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     if settings is None:
         load_dotenv()
         settings = Settings.from_env()
+    relay_required = bool(os.getenv("K_SERVICE"))
+    ice_servers = [IceServer(urls=settings.turn_url, username=settings.turn_username,
+                            credential=settings.turn_credential)] if settings.turn_url else None
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -244,6 +248,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def provision(request: Request, response: Response):
         if not has_token(request, settings.token):
             raise HTTPException(401, "Unauthorized")
+        if relay_required and not ice_servers:
+            raise HTTPException(503, "Hosted browser audio requires a TURN relay")
         payload = await read_payload(request, Provision, MAX_AGENT_REQUEST_BYTES)
         if payload.eventUrl != settings.callback:
             raise HTTPException(422, "Unrecognized callback URL")
@@ -284,7 +290,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         session.offered = True
         session.deadline = monotonic() + CONNECT_SECONDS
-        peer = SmallWebRTCConnection(connection_timeout_secs=CONNECT_SECONDS)
+        peer = SmallWebRTCConnection(ice_servers=ice_servers, connection_timeout_secs=CONNECT_SECONDS)
         accepted = False
         try:
             lines = payload.sdp.splitlines()
@@ -296,6 +302,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             answer = peer.get_answer()
             if not answer or session.terminal:
                 raise ValueError("Session cannot connect")
+            if ice_servers and not any(" typ relay " in line for line in answer["sdp"].splitlines()):
+                raise ValueError("TURN relay did not allocate an audio candidate")
             accepted = True
         except asyncio.CancelledError:
             sessions.finish(session, "failed", "Browser audio negotiation was cancelled")
