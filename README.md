@@ -11,6 +11,17 @@ The service runs a Deepgram, Gemini, and Cartesia cascade for browser test calls
 
 On Windows, the selector event loop keeps Deepgram's streaming WebSocket responsive. The `default` voice preset resolves to the service's `CARTESIA_VOICE_ID`. Raw provider credentials stay server-side. This service uses one worker with in-memory sessions. Restarting it discards session credentials. A session can negotiate one audio connection and runs for up to ten minutes.
 
+## Cloud Run deployment
+
+Build the image with `server/` as the Docker context. The container listens on Cloud Run's `PORT`. Create the first revision with a dedicated runtime service account, a maximum of one instance, and CPU allocated outside requests so the WebRTC pipeline can continue after signaling returns.
+
+- Set `PAI_ORIGIN` to the canonical Vercel production origin and `VOICE_PUBLIC_ORIGIN` to the HTTPS service origin the browser will reach. Include no trailing slash.
+- Set `CARTESIA_VOICE_ID` and optionally override `DEEPGRAM_MODEL` or `GEMINI_MODEL`. Reference Secret Manager versions for `DEEPGRAM_API_KEY`, `GOOGLE_API_KEY`, `CARTESIA_API_KEY`, `VOICE_SERVICE_TOKEN`, and `VOICE_WEBHOOK_SECRET`.
+- Cloud Run handles HTTPS signaling. Set a reachable TLS TURN endpoint in `TURN_URL` and store `TURN_USERNAME` and `TURN_CREDENTIAL` in Secret Manager. Keep these relay credentials on the voice service. The service rejects hosted test sessions until a relay is configured. A hosted test should verify that the relay actually carries audio.
+- Set `VOICE_SERVICE_URL`, `VOICE_SERVICE_TOKEN`, and `VOICE_WEBHOOK_SECRET` on Vercel after the hosted relay and origins are ready. Use the same production token and signing secret on both services.
+
+Connect the private voice repository to Cloud Build, select pushes to `main`, and select the root `cloudbuild.yaml`. The config builds a unique image and updates the existing service without replacing its environment or secret settings. Give the trigger identity Artifact Registry Writer on the image repository, Cloud Run Developer on this service, Service Account User on the runtime identity, and Logs Writer. The default build substitutions target Mumbai, the `pai-voice` registry, and the `pai-voice-agent` service.
+
 ## Verification
 
 Run `uv run ruff check .` and `uv run python -m unittest -v` from `server`. These checks exercise the local API and lifecycle without provider credentials. A browser call uses your configured providers.

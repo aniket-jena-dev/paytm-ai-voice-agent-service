@@ -3,5 +3,6 @@
 server/.env
 server/.env.*
 server/.venv*
+server/.ruff_cache/
 **/__pycache__
 **/*.log
