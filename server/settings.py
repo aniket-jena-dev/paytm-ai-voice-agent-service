@@ -1,5 +1,6 @@
 import os
 import re
+from pathlib import Path
 from dataclasses import dataclass, field
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
@@ -22,6 +23,7 @@ CARTESIA_VOICES = {
     "910fb75e-1d20-4840-ac63-ac6b26a71bdc": "Dev · Friendly host",
     "4877b818-c7fe-4c89-b1cf-eadf8e23da72": "Rohan · Steady communicator",
 }
+GOOGLE_VOICES = ("Kore", "Aoede", "Leda", "Zephyr", "Charon", "Puck")
 DEEPGRAM_VOICES = {
     "anjali-sienna": ("Anjali / Sienna", "flux-anjali-hi", "flux-sienna-en"),
     "jyoti-haley": ("Jyoti / Haley", "flux-jyoti-hi", "flux-haley-en"),
@@ -43,7 +45,7 @@ class LanguageModel(ContractModel):
 
 
 class TextToSpeech(ContractModel):
-    provider: Literal["cartesia", "deepgram"]
+    provider: Literal["cartesia", "deepgram", "google", "gemini"]
     voice: Preset
 
 
@@ -119,6 +121,12 @@ class Settings:
     cloudflare_turn_key_id: str | None = None
     cloudflare_turn_key_secret: str | None = field(default=None, repr=False)
     recordings_bucket: str | None = None
+    local_recordings: Path | None = None
+    google_cloud_tts: bool = False
+
+    @property
+    def can_record(self) -> bool:
+        return bool(self.recordings_bucket or self.local_recordings)
 
     @classmethod
     def from_env(cls):
@@ -132,6 +140,15 @@ class Settings:
         cloudflare_key = os.getenv("CLOUDFLARE_TURN_KEY_ID", "").strip()
         cloudflare_secret = os.getenv("CLOUDFLARE_TURN_KEY_SECRET", "").strip()
         recordings_bucket = os.getenv("GCS_CALL_RECORDINGS_BUCKET", "").strip()
+        local_recordings = None
+        if os.getenv("LOCAL_CALL_RECORDINGS") == "1":
+            if os.getenv("K_SERVICE") or recordings_bucket or any(
+                urlsplit(origin(name)).hostname not in {"localhost", "127.0.0.1", "::1"}
+                for name in ("VOICE_PUBLIC_ORIGIN", "PAI_ORIGIN")
+            ):
+                raise ValueError("Local recording storage requires loopback origins and no cloud bucket")
+            local_recordings = Path(__file__).resolve().parent / "var" / "recordings"
+            local_recordings.mkdir(mode=0o700, parents=True, exist_ok=True)
         if recordings_bucket and not re.fullmatch(r"[a-z0-9][a-z0-9_.-]{1,61}[a-z0-9]", recordings_bucket):
             raise ValueError("Invalid call recordings bucket name")
         if any((turn_url, turn_username, turn_credential)) and not (
@@ -160,6 +177,8 @@ class Settings:
             cloudflare_turn_key_id=cloudflare_key or None,
             cloudflare_turn_key_secret=cloudflare_secret or None,
             recordings_bucket=recordings_bucket or None,
+            local_recordings=local_recordings,
+            google_cloud_tts=os.getenv("GOOGLE_CLOUD_TTS", "1" if os.getenv("K_SERVICE") else "0") == "1",
         )
 
     @property
@@ -173,6 +192,8 @@ class Settings:
     def supports(self, agent: Agent) -> bool:
         valid_voice = (
             agent.tts.voice in DEEPGRAM_VOICES if agent.tts.provider == "deepgram"
+            else agent.tts.voice in GOOGLE_VOICES and (agent.tts.provider == "gemini" or self.google_cloud_tts)
+            if agent.tts.provider in {"google", "gemini"}
             else agent.tts.voice in {"default", self.cartesia_voice_id} or agent.tts.voice in CARTESIA_VOICES
         )
         return (

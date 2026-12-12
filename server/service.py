@@ -18,7 +18,7 @@ import httpx
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from loguru import logger
 from pipecat.transports.smallwebrtc.connection import IceServer, SmallWebRTCConnection
 from pydantic import BaseModel, ValidationError
@@ -28,6 +28,7 @@ from recordings import CallCapture, open_recording, recording_key, upload_record
 from settings import (
     CARTESIA_VOICES,
     DEEPGRAM_VOICES,
+    GOOGLE_VOICES,
     LANGUAGES,
     MAX_AGENT_REQUEST_BYTES,
     Offer,
@@ -190,7 +191,7 @@ class Sessions:
         capture = None
         if session.provision.transcriptOnly:
             capture = CallCapture(record_audio=False)
-        elif session.provision.capture and bucket:
+        elif session.provision.capture and self.settings.can_record:
             capture = CallCapture()
         try:
             if not session.terminal:
@@ -215,12 +216,21 @@ class Sessions:
         if capture.turns:
             artifacts["transcript"] = capture.turns
         wav = capture.wav()
-        if wav and bucket and capture.record_audio:
+        if wav and capture.record_audio and (bucket or self.settings.local_recordings):
             key = recording_key(session.provision.callId)
             try:
-                await upload_recording(self.client, bucket, key, wav)
+                if bucket:
+                    await upload_recording(self.client, bucket, key, wav)
+                elif self.settings.local_recordings:
+                    path = self.settings.local_recordings / f"{session.provision.callId}.wav"
+
+                    def save():
+                        with path.open("xb") as file:
+                            file.write(wav)
+
+                    await asyncio.to_thread(save)
                 artifacts["recordingObjectKey"] = key
-            except (httpx.HTTPError, ValueError, KeyError) as error:
+            except (httpx.HTTPError, ValueError, KeyError, OSError) as error:
                 logger.warning("Recording storage failed for {} ({})",
                                session.provision.callId, type(error).__name__)
         if artifacts:
@@ -307,8 +317,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "ttsProviders": [{
                 "id": "deepgram", "label": "Deepgram Flux", "defaultVoice": next(iter(DEEPGRAM_VOICES)),
                 "voices": [{"id": voice, "label": profiles[0]} for voice, profiles in DEEPGRAM_VOICES.items()],
-            }],
-            **({"recordings": True} if settings.recordings_bucket else {}),
+            }, *[
+                {"id": provider, "label": label, "defaultVoice": GOOGLE_VOICES[0],
+                 "voices": [{"id": voice, "label": voice} for voice in GOOGLE_VOICES]}
+                for provider, label in (("gemini", "Gemini Flash-Lite TTS"), ("google", "Google Chirp 3 HD"))
+                if provider == "gemini" or settings.google_cloud_tts
+            ]],
+            **({"recordings": True} if settings.can_record else {}),
         }
 
     @app.post("/v1/test-sessions")
@@ -324,7 +339,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(422, "Unsupported agent preset")
         if payload.capture and payload.transcriptOnly:
             raise HTTPException(422, "Choose one capture mode")
-        if payload.capture and not settings.recordings_bucket:
+        if payload.capture and not settings.can_record:
             raise HTTPException(503, "Call recording storage is unavailable")
 
         sessions: Sessions = request.app.state.sessions
@@ -412,11 +427,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def get_recording(call_id: UUID, request: Request):
         if not has_token(request, settings.token):
             raise HTTPException(401, "Unauthorized")
-        if not settings.recordings_bucket:
+        if not settings.can_record:
             raise HTTPException(404, "Recording unavailable")
         byte_range = request.headers.get("range")
         if byte_range and not re.fullmatch(r"bytes=(?:[0-9]{1,9}-[0-9]{0,9}|-[0-9]{1,9})", byte_range):
             raise HTTPException(416, "Invalid byte range")
+        if settings.local_recordings:
+            path = settings.local_recordings / f"{call_id}.wav"
+            if not path.is_file() or path.is_symlink():
+                raise HTTPException(404, "Recording unavailable")
+            return FileResponse(path, media_type="audio/wav", headers={"Cache-Control": "private, no-store"})
         sessions: Sessions = request.app.state.sessions
         try:
             stream = await open_recording(sessions.client, settings.recordings_bucket,

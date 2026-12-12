@@ -38,6 +38,7 @@ from pipecat.services.deepgram.stt import DeepgramSTTService
 from pipecat.services.google.llm import GoogleLLMService
 from pipecat.services.settings import TTSSettings
 from pipecat.services.tts_service import TTSService
+from pipecat.services.google.tts import GeminiTTSService, GoogleTTSService
 from pipecat.transcriptions.language import Language
 from pipecat.transports.base_transport import TransportParams
 from pipecat.transports.smallwebrtc.connection import SmallWebRTCConnection
@@ -155,8 +156,11 @@ class DeepgramFluxTTS(TTSService):
 class BilingualSpeech(FrameProcessor):
     """Select the TTS locale before the response reaches the speech service."""
 
-    def __init__(self, language: Language, voices: tuple[str, str] | None = None):
+    def __init__(self, language: Language, voices: tuple[str, str] | None = None, *,
+                 provider: str = "cartesia", voice: str = ""):
         super().__init__()
+        self.provider = provider
+        self.voice = voice
         self.language = language
         self.waiting_for_text = True
         self.voices = voices
@@ -173,10 +177,15 @@ class BilingualSpeech(FrameProcessor):
                     language = Language.HI_IN if "\u0900" <= first_letter <= "\u097f" else Language.EN_IN
                     if language != self.language:
                         self.language = language
-                        if self.voices is None:
-                            delta = CartesiaTTSService.Settings(language=language)
-                        else:
+                        if self.voices:
                             delta = TTSSettings(voice=self.voices[0 if language == Language.HI_IN else 1])
+                        elif self.provider == "google":
+                            delta = GoogleTTSService.Settings(
+                                language=language, voice=f"{language.value}-Chirp3-HD-{self.voice}")
+                        elif self.provider == "gemini":
+                            delta = GeminiTTSService.Settings(language=language)
+                        else:
+                            delta = CartesiaTTSService.Settings(language=language)
                         await self.push_frame(TTSUpdateSettingsFrame(delta=delta), direction)
         await self.push_frame(frame, direction)
 
@@ -255,6 +264,12 @@ async def run_bot(
         _, hindi, english = DEEPGRAM_VOICES[agent.tts.voice]
         deepgram_voices = (hindi, english)
         tts: TTSService = DeepgramFluxTTS(settings.deepgram_key, hindi if language == Language.HI_IN else english)
+    elif agent.tts.provider == "google":
+        tts = GoogleTTSService(settings=GoogleTTSService.Settings(
+            voice=f"{language.value}-Chirp3-HD-{agent.tts.voice}", language=language))
+    elif agent.tts.provider == "gemini":
+        tts = GeminiTTSService(api_key=settings.gemini_key, settings=GeminiTTSService.Settings(
+            model="gemini-3.8-flash-lite-tts", voice=agent.tts.voice, language=language))
     else:
         voice_id = settings.cartesia_voice_id if agent.tts.voice == "default" else agent.tts.voice
         tts_settings = CartesiaTTSService.Settings(voice=voice_id, language=language)
@@ -275,7 +290,9 @@ async def run_bot(
             user_turn_strategies=turn_strategies,
         ),
     )
-    speech_processors: list[FrameProcessor] = [BilingualSpeech(language, deepgram_voices)] if bilingual else []
+    speech_processors: list[FrameProcessor] = [
+        BilingualSpeech(language, deepgram_voices, provider=agent.tts.provider, voice=agent.tts.voice)
+    ] if bilingual else []
     if deepgram_voices:
         speech_processors.append(FirstPhrase())
     audio = None

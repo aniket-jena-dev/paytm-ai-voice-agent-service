@@ -3,6 +3,8 @@ import hashlib
 import hmac
 import json
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from dataclasses import replace
 from time import monotonic
 from unittest.mock import AsyncMock, patch
@@ -89,6 +91,27 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(self.client.post(SESSIONS, json=config, headers=HEADERS).status_code, 200)
         config["agent"]["tts"]["voice"] = "default"
         self.assertEqual(self.client.post(SESSIONS, json=config, headers=HEADERS).status_code, 422)
+
+    def test_local_playback_and_provider_catalog(self):
+        with TemporaryDirectory() as directory, TestClient(create_app(
+            replace(SETTINGS, local_recordings=Path(directory), google_cloud_tts=True)
+        )) as local:
+            catalog = local.get("/v1/test-presets", headers=HEADERS).json()
+            self.assertTrue(catalog["recordings"])
+            for provider in ("google", "gemini"):
+                item = next(row for row in catalog["ttsProviders"] if row["id"] == provider)
+                config = payload()
+                config["agent"]["tts"] = {"provider": provider, "voice": item["defaultVoice"]}
+                self.assertEqual(local.post(SESSIONS, json=config, headers=HEADERS).status_code, 200)
+                config["agent"]["tts"]["voice"] = "unknown"
+                self.assertFalse(replace(SETTINGS, google_cloud_tts=True).supports(Provision.model_validate(config).agent))
+            call_id = uuid4()
+            (Path(directory) / f"{call_id}.wav").write_bytes(b"RIFFtest")
+            url = f"/v1/test-recordings/{call_id}"
+            self.assertEqual(local.get(url).status_code, 401)
+            audio = local.get(url, headers={**HEADERS, "Range": "bytes=0-3"})
+            self.assertEqual(audio.status_code, 206)
+            self.assertEqual(audio.content, b"RIFF")
 
     def test_recording_requires_storage_and_server_authentication(self):
         transcript = self.client.post(SESSIONS, json={**payload(), "transcriptOnly": True}, headers=HEADERS)
