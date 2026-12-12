@@ -92,6 +92,13 @@ class ContractTests(unittest.TestCase):
         config["agent"]["tts"]["voice"] = "default"
         self.assertEqual(self.client.post(SESSIONS, json=config, headers=HEADERS).status_code, 422)
 
+    def test_local_bucket_uses_adc(self):
+        from recordings import storage_headers
+        with patch.dict("os.environ", {"K_SERVICE": ""}), patch("recordings.google.auth.default") as adc:
+            credentials = adc.return_value = (unittest.mock.Mock(token="example"), None)
+            self.assertEqual(asyncio.run(storage_headers(AsyncMock())), {"Authorization": "Bearer example"})
+            credentials[0].refresh.assert_called_once()
+
     def test_local_playback_and_provider_catalog(self):
         with TemporaryDirectory() as directory, TestClient(create_app(
             replace(SETTINGS, local_recordings=Path(directory), google_cloud_tts=True)

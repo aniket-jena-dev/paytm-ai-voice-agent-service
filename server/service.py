@@ -262,6 +262,8 @@ def selector_loop() -> asyncio.AbstractEventLoop:
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     if settings is None:
+        if not os.getenv("K_SERVICE"):
+            load_dotenv(".env.local")
         load_dotenv()
         settings = Settings.from_env()
     relay_required = bool(os.getenv("K_SERVICE"))

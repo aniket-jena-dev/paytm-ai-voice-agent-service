@@ -1,12 +1,17 @@
 """Bounded browser-test artifacts and private Cloud Storage access."""
 
+import asyncio
 import io
+import os
 import wave
 from dataclasses import dataclass, field
 from urllib.parse import quote
 from uuid import UUID
 
 import httpx
+import google.auth
+from google.auth.exceptions import GoogleAuthError
+from google.auth.transport.requests import Request
 
 SAMPLE_RATE = 16000
 MAX_AUDIO_BYTES = SAMPLE_RATE * 2 * 2 * 600
@@ -50,7 +55,21 @@ class CallCapture:
         return output.getvalue()
 
 
+def local_storage_headers() -> dict[str, str]:
+    # Local development uses gcloud ADC. Never persist a service-account key.
+    try:
+        credentials, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/devstorage.read_write"])
+        credentials.refresh(Request())
+    except GoogleAuthError as error:
+        raise ValueError("Local storage authentication unavailable") from error
+    if not credentials.token:
+        raise ValueError("Missing local storage access token")
+    return {"Authorization": "Bearer " + credentials.token}
+
+
 async def storage_headers(client: httpx.AsyncClient) -> dict[str, str]:
+    if not os.getenv("K_SERVICE"):
+        return await asyncio.to_thread(local_storage_headers)
     response = await client.get(
         "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token",
         headers={"Metadata-Flavor": "Google"},
