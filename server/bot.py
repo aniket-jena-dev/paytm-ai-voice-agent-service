@@ -7,11 +7,9 @@
 """Create an isolated Pipecat cascade from a saved PAI agent draft."""
 
 import re
-import wave
 from asyncio import Event, TaskGroup
 from collections.abc import AsyncGenerator, Callable
 from contextlib import aclosing
-from io import BytesIO
 from socket import AF_INET
 
 import aiohttp
@@ -52,6 +50,7 @@ from pipecat.utils.errors import ErrorCategory, classify_http_status_code
 from pipecat.workers.runner import WorkerRunner
 
 from recordings import SAMPLE_RATE, CallCapture
+from speech import FirstPhrase, ReplyTiming, speech_pcm
 from settings import DEEPGRAM_VOICES, LANGUAGES, Agent, LanguageCode, Rehearsal, Settings
 
 PAI_POLICY = (
@@ -141,17 +140,14 @@ class DeepgramFluxTTS(TTSService):
                     yield ErrorFrame("Deepgram speech synthesis failed", category=category,
                                      fatal=category in {ErrorCategory.QUOTA, ErrorCategory.AUTHENTICATION})
                     return
-                with wave.open(BytesIO(await response.read()), "rb") as wav:
-                    if wav.getnchannels() != 1 or wav.getsampwidth() != 2:
-                        raise ValueError("Unexpected audio format")
-                    samples = wav.readframes(wav.getnframes())
-                    rate = wav.getframerate()
-                if not samples:
-                    raise ValueError("Empty synthesis")
-                await self.stop_ttfb_metrics()
-                await self.start_tts_usage_metrics(text)
-                yield TTSAudioRawFrame(samples, rate, 1, context_id=context_id)
-        except (OSError, EOFError, wave.Error, ValueError, aiohttp.ClientError) as error:
+                first = True
+                async for samples in speech_pcm(response.content):
+                    if first:
+                        await self.stop_ttfb_metrics()
+                        await self.start_tts_usage_metrics(text)
+                        first = False
+                    yield TTSAudioRawFrame(samples, 24000, 1, context_id=context_id)
+        except (OSError, EOFError, ValueError, aiohttp.ClientError) as error:
             yield ErrorFrame(f"Deepgram speech synthesis failed ({type(error).__name__})",
                              category=ErrorCategory.CONNECTIVITY)
 
@@ -279,9 +275,11 @@ async def run_bot(
             user_turn_strategies=turn_strategies,
         ),
     )
-    speech_processors = [BilingualSpeech(language, deepgram_voices)] if bilingual else []
+    speech_processors: list[FrameProcessor] = [BilingualSpeech(language, deepgram_voices)] if bilingual else []
+    if deepgram_voices:
+        speech_processors.append(FirstPhrase())
     audio = None
-    if capture is not None:
+    if capture is not None and capture.record_audio:
         audio = AudioBufferProcessor(
             sample_rate=SAMPLE_RATE, num_channels=2, buffer_size=SAMPLE_RATE * 2 * 5,
             auto_start_recording=True,
@@ -291,6 +289,7 @@ async def run_bot(
         async def on_audio_data(_buffer, pcm, _sample_rate, _channels):
             capture.append_audio(pcm)
 
+    if capture is not None:
         @user.event_handler("on_user_turn_stopped")
         async def on_user_turn_stopped(_aggregator, _strategy, message):
             capture.append_turn("caller", message.content)
@@ -300,7 +299,7 @@ async def run_bot(
             capture.append_turn("agent", message.content, message.interrupted)
 
     worker = PipelineWorker(
-        Pipeline([transport.input(), stt, user, llm, *speech_processors, tts, transport.output(),
+        Pipeline([transport.input(), stt, user, llm, *speech_processors, tts, ReplyTiming(), transport.output(),
                   *([audio] if audio is not None else []), assistant]),
         params=PipelineParams(enable_metrics=True),
         enable_rtvi=False,

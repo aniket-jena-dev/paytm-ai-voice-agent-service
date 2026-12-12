@@ -18,11 +18,14 @@ def recording_key(call_id: UUID) -> str:
 
 @dataclass
 class CallCapture:
+    record_audio: bool = True
     pcm: bytearray = field(default_factory=bytearray, repr=False)
     turns: list[dict] = field(default_factory=list, repr=False)
     remaining_text_bytes: int = 7500
 
     def append_audio(self, data: bytes) -> None:
+        if not self.record_audio:
+            return
         remaining = MAX_AUDIO_BYTES - len(self.pcm)
         self.pcm.extend(data[:remaining])
 

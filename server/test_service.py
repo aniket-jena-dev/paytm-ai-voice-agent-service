@@ -91,6 +91,15 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(self.client.post(SESSIONS, json=config, headers=HEADERS).status_code, 422)
 
     def test_recording_requires_storage_and_server_authentication(self):
+        transcript = self.client.post(SESSIONS, json={**payload(), "transcriptOnly": True}, headers=HEADERS)
+        self.assertEqual(transcript.status_code, 200)
+        both = self.client.post(SESSIONS, json={**payload(), "transcriptOnly": True, "capture": True}, headers=HEADERS)
+        self.assertEqual(both.status_code, 422)
+        text = CallCapture(record_audio=False)
+        text.append_audio(b"1234")
+        text.append_turn("caller", "Hello")
+        self.assertEqual(text.wav(), b"")
+        self.assertEqual(text.turns[0]["text"], "Hello")
         call = self.client.post(SESSIONS, json={**payload(), "capture": True}, headers=HEADERS)
         self.assertEqual(call.status_code, 503)
         self.assertNotIn("recordings", self.client.get("/v1/test-presets", headers=HEADERS).json())

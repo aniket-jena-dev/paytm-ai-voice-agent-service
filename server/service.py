@@ -187,7 +187,11 @@ class Sessions:
             self.finish(session, "completed" if completed else "failed", outcome)
 
         bucket = self.settings.recordings_bucket
-        capture = CallCapture() if session.provision.capture and bucket else None
+        capture = None
+        if session.provision.transcriptOnly:
+            capture = CallCapture(record_audio=False)
+        elif session.provision.capture and bucket:
+            capture = CallCapture()
         try:
             if not session.terminal:
                 await run_bot(
@@ -203,15 +207,15 @@ class Sessions:
             self.finish(session, "failed", "Voice pipeline failed")
         finally:
             await peer.disconnect()
-            if capture is not None and bucket and session.started is not None:
+            if capture is not None and session.started is not None:
                 await self.publish_artifacts(session, capture, bucket)
 
-    async def publish_artifacts(self, session: Session, capture: CallCapture, bucket: str):
+    async def publish_artifacts(self, session: Session, capture: CallCapture, bucket: str | None):
         artifacts: dict[str, object] = {}
         if capture.turns:
             artifacts["transcript"] = capture.turns
         wav = capture.wav()
-        if wav:
+        if wav and bucket and capture.record_audio:
             key = recording_key(session.provision.callId)
             try:
                 await upload_recording(self.client, bucket, key, wav)
@@ -318,6 +322,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(422, "Unrecognized callback URL")
         if not settings.supports(payload.agent):
             raise HTTPException(422, "Unsupported agent preset")
+        if payload.capture and payload.transcriptOnly:
+            raise HTTPException(422, "Choose one capture mode")
         if payload.capture and not settings.recordings_bucket:
             raise HTTPException(503, "Call recording storage is unavailable")
 

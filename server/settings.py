@@ -71,6 +71,7 @@ class Provision(ContractModel):
     eventUrl: Annotated[str, StringConstraints(max_length=512)]
     rehearsal: Rehearsal | None = None
     capture: bool = False
+    transcriptOnly: bool = False
 
 
 class Offer(ContractModel):
