@@ -14,6 +14,7 @@ from time import monotonic, time
 from typing import Literal, TypeVar
 from uuid import UUID, uuid4
 
+import aiohttp
 import httpx
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request, Response
@@ -98,9 +99,11 @@ class Session:
 
 
 class Sessions:
-    def __init__(self, settings: Settings, client: httpx.AsyncClient):
+    def __init__(self, settings: Settings, client: httpx.AsyncClient,
+                 speech_pool: aiohttp.BaseConnector | None = None):
         self.settings = settings
         self.client = client
+        self.speech_pool = speech_pool
         self.outbox = (Outbox(client, settings.recordings_bucket, settings.webhook_secret, settings.callback)
                        if settings.recordings_bucket and os.getenv("K_SERVICE") else None)
         self.records: dict[UUID, Session] = {}
@@ -224,6 +227,7 @@ class Sessions:
                     lambda: self.connected(session), on_finish,
                     rehearsal=session.provision.rehearsal,
                     capture=capture,
+                    speech_pool=self.speech_pool,
                 )
             if not session.terminal:
                 self.finish(session, "failed", "Voice pipeline stopped unexpectedly")
@@ -308,8 +312,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        async with httpx.AsyncClient(timeout=3, follow_redirects=False, trust_env=False) as client:
-            sessions = Sessions(settings, client)
+        # Only transport connections are reused. Each call has its own
+        # speech client, authorization headers, model state and audio.
+        async with (
+            httpx.AsyncClient(timeout=3, follow_redirects=False, trust_env=False) as client,
+            aiohttp.TCPConnector(keepalive_timeout=45, ttl_dns_cache=120) as speech_pool,
+        ):
+            sessions = Sessions(settings, client, speech_pool)
             app.state.sessions = sessions
             if sessions.outbox:
                 sessions.spawn(sessions.recover_events())

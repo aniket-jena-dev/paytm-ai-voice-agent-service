@@ -2,15 +2,25 @@
 
 import re
 import struct
+from asyncio import StreamReader as AsyncStreamReader
 from collections.abc import AsyncIterator
 from time import monotonic
 
 from aiohttp import StreamReader
 from loguru import logger
 from pipecat.frames.frames import (
-    AggregatedTextFrame, CancelFrame, EndFrame, Frame, InterruptionFrame,
-    LLMFullResponseEndFrame, LLMFullResponseStartFrame, LLMTextFrame,
-    TTSAudioRawFrame, UserStoppedSpeakingFrame,
+    AggregatedTextFrame,
+    CancelFrame,
+    EndFrame,
+    Frame,
+    InterruptionFrame,
+    LLMFullResponseEndFrame,
+    LLMFullResponseStartFrame,
+    LLMTextFrame,
+    TTSAudioRawFrame,
+    UserStartedSpeakingFrame,
+    UserStoppedSpeakingFrame,
+    VADUserStoppedSpeakingFrame,
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.utils.text.base_text_aggregator import TextType
@@ -23,6 +33,17 @@ class FirstPhrase(FrameProcessor):
         super().__init__(enable_direct_mode=True)
         self.pending: str | None = None
 
+    def generation_failed(self, *, recoverable: bool, hindi: bool):
+        if self.pending is None:
+            # Already interrupted, or the first phrase has gone to synthesis.
+            return
+        self.pending = None
+        if recoverable:
+            self.pending = (
+                "सॉरी, मेरी तरफ़ से थोड़ी दिक्कत हुई। एक बार फिर से बोलेंगे?"
+                if hindi else "Sorry, I had a technical issue. Could you repeat that?"
+            )
+
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         await super().process_frame(frame, direction)
         if isinstance(frame, (InterruptionFrame, CancelFrame)):
@@ -32,13 +53,18 @@ class FirstPhrase(FrameProcessor):
                 self.pending = None if frame.skip_tts else ""
             elif self.pending is not None and isinstance(frame, LLMTextFrame) and not frame.skip_tts and frame.append_to_context:
                 text = self.pending + frame.text
-                # Periods need lookahead (initials, amounts). Never cut inside 1,00,000.
-                pause = re.search(r"[.!?।]|[,;](?=\s)", text)
+                # A short opener ("Sure," / "हाँ,") shouldn't disable streaming
+                # for the rest of the turn. Let Pipecat resolve periods, including
+                # initials and decimals. Never cut inside an amount like 1,00,000.
+                pause = next((
+                    mark for mark in re.finditer(r"[.!?।]|[,;](?=\s)", text)
+                    if mark[0] not in ",;" or len(text[:mark.start()].split()) >= 6
+                ), None)
                 if pause is None and len(text) < 160:
                     self.pending = text
                     return
                 self.pending = None
-                if pause and pause[0] != "." and (pause[0] in "!?।" or len(text[:pause.start()].split()) >= 6):
+                if pause and pause[0] != ".":
                     first, rest = text[:pause.end()], text[pause.end():]
                     await self.push_frame(AggregatedTextFrame(first, TextType.SENTENCE), direction)
                     if not rest:
@@ -53,26 +79,63 @@ class FirstPhrase(FrameProcessor):
 
 
 class ReplyTiming(FrameProcessor):
-    """Measure pipeline time to first playable frame without logging conversation data."""
+    """Measure one reply per turn. All timestamps use the same monotonic clock."""
 
     def __init__(self):
         super().__init__(enable_direct_mode=True)
-        self.stopped: float | None = None
+        self.last_speech: float | None = None
+        self.started: float | None = None
+        self.text: float | None = None
+        self.request: float | None = None
+        self.opening = False
+
+    def begin(self, *, opening: bool = False):
+        self.started = monotonic()
+        self.opening = opening
+        self.text = self.request = None
+
+    def observe_text(self, frame: Frame):
+        if (self.started is not None and self.text is None and isinstance(frame, LLMTextFrame)
+                and not frame.skip_tts and frame.text.strip()):
+            self.text = monotonic()
+
+    def synthesis_requested(self):
+        if self.started is not None and self.request is None:
+            self.request = monotonic()
+
+    def report(self):
+        start = self.started
+        if start is None:
+            return
+        now = monotonic()
+        kind = "opening" if self.opening else "turn"
+        metrics = {f"voice_{kind}_to_audio_ms": now - start}
+        if not self.opening and self.last_speech is not None and self.last_speech <= start:
+            metrics["speech_end_to_turn_ms"] = start - self.last_speech
+        if self.text is not None:
+            metrics["turn_to_text_ms"] = self.text - start
+        if self.request is not None:
+            if self.text is not None and self.request >= self.text:
+                metrics["text_to_request_ms"] = self.request - self.text
+            metrics["request_to_audio_ms"] = now - self.request
+        logger.info(" ".join(f"{name}={round(value * 1000)}" for name, value in metrics.items()))
+        self.started = self.last_speech = None
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         await super().process_frame(frame, direction)
         if direction == FrameDirection.DOWNSTREAM:
-            if isinstance(frame, UserStoppedSpeakingFrame):
-                self.stopped = monotonic()
-            elif isinstance(frame, (InterruptionFrame, CancelFrame)):
-                self.stopped = None
-            elif isinstance(frame, TTSAudioRawFrame) and self.stopped is not None:
-                logger.info("voice_turn_to_audio_ms={}", round((monotonic() - self.stopped) * 1000))
-                self.stopped = None
+            if isinstance(frame, VADUserStoppedSpeakingFrame):
+                self.last_speech = monotonic() - frame.stop_secs
+            elif isinstance(frame, UserStoppedSpeakingFrame):
+                self.begin()
+            elif isinstance(frame, (UserStartedSpeakingFrame, InterruptionFrame, CancelFrame)):
+                self.started = self.last_speech = None
+            elif isinstance(frame, TTSAudioRawFrame) and frame.audio:
+                self.report()
         await self.push_frame(frame, direction)
 
 
-async def speech_pcm(stream: StreamReader) -> AsyncIterator[bytes]:
+async def speech_pcm(stream: StreamReader | AsyncStreamReader) -> AsyncIterator[bytes]:
     """Read mono 24 kHz PCM in at most 40 ms blocks, even across odd HTTP boundaries."""
     header = await stream.readexactly(12)
     if header[:4] != b"RIFF" or header[8:] != b"WAVE":

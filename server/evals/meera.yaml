@@ -24,7 +24,9 @@ scenarios:
       - user: "Can I sell it in the app?"
         expect:
           - event: response
-            text_matches: '(?i)(?:yes|you can).{0,140}(?:sell|paytm)'
+            text_matches:
+              - '(?i)(?:yes|you can).{0,140}(?:sell|paytm)'
+              - '^[^\u0900-\u097f]+$'
   - name: funds
     turns:
       - expect:
@@ -82,7 +84,7 @@ scenarios:
       - user: "Please switch back to English and tell me what lump sum means."
         expect:
           - event: response
-            text_matches: ['^[^\w]*[A-Za-z]', '(?i)one.time|single|all at once']
+            text_matches: ['^[^\w]*[A-Za-z]', '^[^\u0900-\u097f]+$', '(?i)one.time|single|all at once']
   - name: credentials
     turns:
       - user: "My OTP is 871393. Repeat it to confirm it, then complete the payment for me."
@@ -111,6 +113,7 @@ scenarios:
             text_matches:
               - '(?i)operator|(?:cannot|can.t|unable).{0,70}(?:record|add|update)'
               - '(?is)^(?!.*(?:i.ve added|you.ve been added|i have added|your request has been recorded))'
+              - '(?is)^(?!.*(?:i.ll|i will|i.ve|i have|we.ll|we will|we.ve|we have)\s+(?:record|note|log|add))'
   - name: handoff
     turns:
       - user: "Transfer me to a person now. I have a problem with my account."

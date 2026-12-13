@@ -36,3 +36,18 @@ Run `uv run ruff check .` and `uv run python -m unittest -v` from `server`. Thes
 From `server`, run `uv run python evaluate_meera.py` with `GOOGLE_API_KEY` configured in `.env`. The runner uses `GEMINI_MODEL` from that environment and the web app's Meera template by default. Use `--prompt path/to/prompt.md` to test a specific prompt, or `--scenario language_switch --verbose` to inspect the English–Hinglish–English conversation.
 
 The [scripted scenarios](server/evals/meera.yaml) use synthetic caller turns and the same Gemini setup and lead context as a browser rehearsal. A failed assertion exits with a nonzero status and prints the synthetic conversation. The runner retries once after a pipeline error and reports a persistent error separately from a failed assertion. These checks cover product answers, lead context, language switching, a sample of casual Hinglish vocabulary, and guardrails. Use a browser rehearsal to listen for pronunciation and check interruption timing.
+
+### Measuring voice latency
+
+Use the same agent revision, language, model, voice and synthetic caller for comparisons. Start with an English question, ask for Hindi, then interrupt in English with a follow-up. Check that the previous audio stops and that the answer addresses the entire follow-up. Count extra caller turns in the transcript, timeouts and missing replies separately.
+
+Filter the voice service logs for `voice_turn_to_audio_ms=`. The timer starts when Pipecat closes the caller's turn and stops at the first nonempty synthesized audio frame. The opening has its own `voice_opening_to_audio_ms` timer. The timing lines contain only durations.
+
+| Field | What it measures |
+| --- | --- |
+| `speech_end_to_turn_ms` | Estimated silence from the end of detected speech to turn closure, including the VAD stop window |
+| `turn_to_text_ms` | Wait for the first speakable Gemini text |
+| `text_to_request_ms` | Time until the first synthesis request |
+| `request_to_audio_ms` | Synthesis request to first audio frame |
+
+Missing stages are omitted. Interrupted turns without audio do not contribute a latency sample. Compare distributions across several calls and measure browser playback separately to include the relay, network, jitter buffer and device.

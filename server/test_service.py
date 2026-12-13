@@ -7,9 +7,10 @@ from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 from uuid import uuid4
 
+import aiohttp
 import httpx
 from aiortc import AudioStreamTrack, RTCPeerConnection, RTCSessionDescription
 from fastapi.testclient import TestClient
@@ -17,15 +18,32 @@ from pipecat.frames.frames import (
     ErrorFrame,
     LLMFullResponseStartFrame,
     LLMTextFrame,
+    STTMetadataFrame,
+    TranscriptionFinalizedFrame,
+    TranscriptionFrame,
     TTSAudioRawFrame,
     TTSUpdateSettingsFrame,
+    VADUserStartedSpeakingFrame,
+    VADUserStoppedSpeakingFrame,
 )
-from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessor, FrameProcessorSetup
 from pipecat.services.deepgram.stt import DeepgramSTTService
 from pipecat.transcriptions.language import Language
+from pipecat.turns.user_stop.speech_timeout_user_turn_stop_strategy import (
+    SpeechTimeoutUserTurnStopStrategy,
+)
+from pipecat.utils.asyncio.task_manager import TaskManager
 from pipecat.utils.errors import ErrorCategory
 
-from bot import BilingualSpeech, RehearsalTTS, provider_error_ends_call
+from bot import (
+    BILINGUAL_FINAL_PAUSE,
+    BILINGUAL_TRANSCRIPT_WAIT,
+    BILINGUAL_VAD_STOP,
+    BilingualSpeech,
+    DeepgramFluxTTS,
+    RehearsalTTS,
+    provider_error_ends_call,
+)
 from outbox import Outbox
 from recordings import CallCapture, recording_key
 from service import CLOUDFLARE_TLS_TURN, Session, Sessions, create_app
@@ -123,7 +141,7 @@ class ContractTests(unittest.TestCase):
         local_credentials.cache_clear()
         self.addCleanup(local_credentials.cache_clear)
         with patch.dict("os.environ", {"K_SERVICE": ""}), patch("recordings.google.auth.default") as adc:
-            credentials = adc.return_value = (unittest.mock.Mock(token="example", valid=False), None)
+            credentials = adc.return_value = (Mock(token="example", valid=False), None)
             self.assertEqual(asyncio.run(storage_headers(AsyncMock())), {"Authorization": "Bearer example"})
             credentials[0].valid = True
             self.assertEqual(asyncio.run(storage_headers(AsyncMock())), {"Authorization": "Bearer example"})
@@ -295,7 +313,8 @@ class ContractTests(unittest.TestCase):
             finally:
                 await browser.close()
 
-        async def stub_pipeline(peer, _agent, _settings, stop, connected, _finish, *, rehearsal=None, capture=None):
+        async def stub_pipeline(peer, _agent, _settings, stop, connected, _finish, *,
+                                rehearsal=None, capture=None, speech_pool=None):
             @peer.event_handler("connected")
             async def on_connected(_peer):
                 connected()
@@ -307,6 +326,53 @@ class ContractTests(unittest.TestCase):
 
 
 class BilingualTests(unittest.IsolatedAsyncioTestCase):
+    async def test_resume_cancels_fast_close_and_late_final_releases_turn(self):
+        strategy = SpeechTimeoutUserTurnStopStrategy(user_speech_timeout=BILINGUAL_FINAL_PAUSE)
+        await strategy.setup(Mock(spec=FrameProcessorSetup, task_manager=TaskManager()))
+        self.addAsyncCleanup(strategy.handle_user_turn_stopped)
+        self.assertLess(BILINGUAL_VAD_STOP + BILINGUAL_FINAL_PAUSE, 0.95)
+        with patch.object(strategy, "report_user_turn_stopped", new_callable=AsyncMock) as stopped:
+            await strategy.process_frame(STTMetadataFrame("test", BILINGUAL_TRANSCRIPT_WAIT))
+            await strategy.process_frame(VADUserStartedSpeakingFrame())
+            await strategy.process_frame(TranscriptionFrame("Back to English.", "fixture", "", finalized=True))
+            await strategy.process_frame(VADUserStoppedSpeakingFrame(stop_secs=BILINGUAL_VAD_STOP))
+            await strategy.process_frame(VADUserStartedSpeakingFrame())
+            await strategy.process_frame(TranscriptionFrame("Are returns guaranteed?", "fixture", ""))
+            await strategy.process_frame(VADUserStoppedSpeakingFrame(stop_secs=BILINGUAL_VAD_STOP))
+            await asyncio.sleep(BILINGUAL_FINAL_PAUSE + 0.05)
+            stopped.assert_not_awaited()
+            await strategy.process_frame(TranscriptionFinalizedFrame())
+            stopped.assert_awaited_once()
+
+    async def test_speech_sessions_share_only_the_connector(self):
+        async with aiohttp.TCPConnector() as pool:
+            first = DeepgramFluxTTS("fixture", "first", pool)
+            second = DeepgramFluxTTS("fixture", "second", pool)
+            try:
+                self.assertIsNot(first.http, second.http)
+                self.assertIs(first.http.connector, second.http.connector)
+                await first.http.close()
+                self.assertFalse(second.http.closed)
+                self.assertFalse(pool.closed)
+            finally:
+                await first.http.close()
+                await second.http.close()
+        self.assertTrue(pool.closed)
+
+    async def test_partial_audio_is_never_replayed(self):
+        service = RehearsalTTS(api_key="fixture", settings=RehearsalTTS.Settings(voice="fixture"))
+
+        async def synthesize(_service, text, context_id):
+            yield TTSAudioRawFrame(b"12", 24000, 1)
+            yield ErrorFrame(error="Unknown error occurred: timeout")
+
+        try:
+            with patch("bot.CartesiaHttpTTSService.run_tts", synthesize):
+                frames = [type(frame) async for frame in service.run_tts("Hello", "fixture")]
+            self.assertEqual(frames, [TTSAudioRawFrame, ErrorFrame])
+        finally:
+            await service.http.close()
+
     async def test_recoverable_provider_error_keeps_call_open(self):
         provider = FrameProcessor()
         frame = ErrorFrame("Provider connection timed out", processor=provider, category=ErrorCategory.CONNECTIVITY)
