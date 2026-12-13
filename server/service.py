@@ -24,6 +24,7 @@ from pipecat.transports.smallwebrtc.connection import IceServer, SmallWebRTCConn
 from pydantic import BaseModel, ValidationError
 
 from bot import run_bot
+from outbox import Outbox
 from recordings import CallCapture, open_recording, recording_key, upload_recording
 from settings import (
     CARTESIA_VOICES,
@@ -100,6 +101,8 @@ class Sessions:
     def __init__(self, settings: Settings, client: httpx.AsyncClient):
         self.settings = settings
         self.client = client
+        self.outbox = (Outbox(client, settings.recordings_bucket, settings.webhook_secret, settings.callback)
+                       if settings.recordings_bucket and os.getenv("K_SERVICE") else None)
         self.records: dict[UUID, Session] = {}
         self.tasks: set[asyncio.Task] = set()
 
@@ -143,28 +146,49 @@ class Sessions:
                 data["durationSeconds"] = min(MEDIA_SECONDS, int(monotonic() - session.started))
         if artifacts:
             data.update(artifacts)
-        body = json.dumps(data, separators=(",", ":")).encode()
+        body = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()
         previous = session.delivery
 
         async def deliver():
             if previous is not None:
                 await previous
-            for delay in (0, 0.25, 1, 2):
-                await asyncio.sleep(delay)
-                try:
-                    response = await self.client.post(
-                        self.settings.callback, content=body,
-                        headers=signed_headers(self.settings.webhook_secret, body, str(int(time()))),
-                    )
-                    if response.is_success:
-                        return
-                    if response.status_code < 500:
-                        break
-                except httpx.TransportError:
-                    continue
-            logger.warning("PAI did not acknowledge {} for {}", kind, call_id)
+            await self.send_event(body)
 
         session.delivery = self.spawn(deliver())
+
+    async def send_event(self, body: bytes, saved: str | None = None):
+        retry_after = 0
+        for delay in (0, 0.25, 1, 2, 5, 15, 30):
+            await asyncio.sleep(max(delay, retry_after))
+            retry_after = 0
+            try:
+                response = await self.client.post(
+                    self.settings.callback, content=body,
+                    headers=signed_headers(self.settings.webhook_secret, body, str(int(time()))),
+                )
+                if response.is_success:
+                    if self.outbox and saved:
+                        await self.outbox.ack(saved)
+                    return
+                if response.status_code in (408, 429, 503):
+                    value = response.headers.get("retry-after", "")
+                    retry_after = min(int(value), 120) if value.isdecimal() and len(value) < 8 else 1
+                elif response.status_code < 500:
+                    break
+            except httpx.TransportError:
+                pass
+            if self.outbox and not saved:
+                saved = await self.outbox.defer(body)
+        logger.warning("PAI did not acknowledge event {}", json.loads(body)["id"])
+
+    async def recover_events(self):
+        if not self.outbox:
+            return
+        try:
+            async for key, body in self.outbox.pending():
+                await self.send_event(body, key)
+        except Exception as error:
+            logger.warning("Event recovery unavailable ({})", type(error).__name__)
 
     def connected(self, session: Session) -> bool:
         if session.terminal or session.started is not None:
@@ -207,14 +231,24 @@ class Sessions:
             logger.warning("Pipeline stopped for {} ({})", session.provision.callId, type(error).__name__)
             self.finish(session, "failed", "Voice pipeline failed")
         finally:
-            await peer.disconnect()
-            if capture is not None and session.started is not None:
-                await self.publish_artifacts(session, capture, bucket)
+            try:
+                await asyncio.wait_for(peer.disconnect(), timeout=4)
+            except Exception as error:
+                logger.warning("Peer cleanup failed ({})", type(error).__name__)
+            finally:
+                if capture is not None and session.started is not None:
+                    await self.publish_artifacts(session, capture, bucket)
 
     async def publish_artifacts(self, session: Session, capture: CallCapture, bucket: str | None):
         artifacts: dict[str, object] = {}
-        if capture.turns:
-            artifacts["transcript"] = capture.turns
+        chunks = capture.chunks()
+        if len(chunks) == 1:
+            artifacts["transcript"] = chunks[0]
+        elif chunks:
+            for index, chunk in enumerate(chunks):
+                self.queue_event(session, "artifacts", artifacts={
+                    "transcript": chunk, "part": index, "parts": len(chunks),
+                })
         wav = capture.wav()
         if wav and capture.record_audio and (bucket or self.settings.local_recordings):
             key = recording_key(session.provision.callId)
@@ -233,6 +267,8 @@ class Sessions:
             except (httpx.HTTPError, ValueError, KeyError, OSError) as error:
                 logger.warning("Recording storage failed for {} ({})",
                                session.provision.callId, type(error).__name__)
+        if capture.record_audio and "recordingObjectKey" not in artifacts:
+            artifacts["recordingFailed"] = True
         if artifacts:
             self.queue_event(session, "artifacts", artifacts=artifacts)
 
@@ -275,6 +311,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         async with httpx.AsyncClient(timeout=3, follow_redirects=False, trust_env=False) as client:
             sessions = Sessions(settings, client)
             app.state.sessions = sessions
+            if sessions.outbox:
+                sessions.spawn(sessions.recover_events())
             sweeper = asyncio.create_task(sessions.sweep())
             try:
                 yield
@@ -305,6 +343,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not has_token(request, settings.token):
             raise HTTPException(401, "Unauthorized")
         response.headers["cache-control"] = "no-store"
+        cartesia = bool(settings.cartesia_key and settings.cartesia_voice_id)
         return {
             "version": 1,
             "languages": [
@@ -314,8 +353,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "stt": {"provider": "deepgram", "model": settings.deepgram_model},
             "llm": {"provider": "gemini", "model": settings.gemini_model},
             "llmModels": settings.gemini_models,
-            "tts": {"provider": "cartesia", "voice": "default"},
-            "voices": [{"id": voice_id, "label": label} for voice_id, label in CARTESIA_VOICES.items()],
+            "tts": ({"provider": "cartesia", "voice": "default"} if cartesia else
+                    {"provider": "deepgram", "voice": next(iter(DEEPGRAM_VOICES))}),
+            "voices": [{"id": voice_id, "label": label} for voice_id, label in CARTESIA_VOICES.items()] if cartesia else [],
             "ttsProviders": [{
                 "id": "deepgram", "label": "Deepgram Flux", "defaultVoice": next(iter(DEEPGRAM_VOICES)),
                 "voices": [{"id": voice, "label": profiles[0]} for voice, profiles in DEEPGRAM_VOICES.items()],
@@ -439,6 +479,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if not path.is_file() or path.is_symlink():
                 raise HTTPException(404, "Recording unavailable")
             return FileResponse(path, media_type="audio/wav", headers={"Cache-Control": "private, no-store"})
+        if not settings.recordings_bucket:
+            raise HTTPException(404, "Recording unavailable")
         sessions: Sessions = request.app.state.sessions
         try:
             stream = await open_recording(sessions.client, settings.recordings_bucket,

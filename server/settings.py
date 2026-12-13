@@ -1,7 +1,7 @@
 import os
 import re
-from pathlib import Path
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -167,8 +167,10 @@ class Settings:
             webhook_secret=secret,
             deepgram_key=required("DEEPGRAM_API_KEY"),
             gemini_key=required("GOOGLE_API_KEY"),
-            cartesia_key=required("CARTESIA_API_KEY"),
-            cartesia_voice_id=str(UUID(required("CARTESIA_VOICE_ID"))),
+            cartesia_key=os.getenv("CARTESIA_API_KEY", "").strip(),
+            cartesia_voice_id=(str(UUID(required("CARTESIA_VOICE_ID")))
+                               if os.getenv("CARTESIA_API_KEY", "").strip() and os.getenv("CARTESIA_VOICE_ID")
+                               else ""),
             deepgram_model=os.getenv("DEEPGRAM_MODEL", "nova-3"),
             gemini_model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite"),
             turn_url=turn_url or None,
@@ -194,7 +196,8 @@ class Settings:
             agent.tts.voice in DEEPGRAM_VOICES if agent.tts.provider == "deepgram"
             else agent.tts.voice in GOOGLE_VOICES and (agent.tts.provider == "gemini" or self.google_cloud_tts)
             if agent.tts.provider in {"google", "gemini"}
-            else agent.tts.voice in {"default", self.cartesia_voice_id} or agent.tts.voice in CARTESIA_VOICES
+            else bool(self.cartesia_key and self.cartesia_voice_id) and (
+                agent.tts.voice in {"default", self.cartesia_voice_id} or agent.tts.voice in CARTESIA_VOICES)
         )
         return (
             agent.stt.model == self.deepgram_model

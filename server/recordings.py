@@ -2,14 +2,17 @@
 
 import asyncio
 import io
+import json
 import os
 import wave
 from dataclasses import dataclass, field
+from functools import lru_cache
+from threading import Lock
 from urllib.parse import quote
 from uuid import UUID
 
-import httpx
 import google.auth
+import httpx
 from google.auth.exceptions import GoogleAuthError
 from google.auth.transport.requests import Request
 
@@ -26,7 +29,11 @@ class CallCapture:
     record_audio: bool = True
     pcm: bytearray = field(default_factory=bytearray, repr=False)
     turns: list[dict] = field(default_factory=list, repr=False)
-    remaining_text_bytes: int = 7500
+    remaining_text_bytes: int = 256_000
+    starts: dict[str, int] = field(default_factory=dict)
+
+    def position(self, pending: bytes) -> int:
+        return min(MAX_AUDIO_BYTES, len(self.pcm) + len(pending)) * 1000 // (4 * SAMPLE_RATE)
 
     def append_audio(self, data: bytes) -> None:
         if not self.record_audio:
@@ -34,16 +41,41 @@ class CallCapture:
         remaining = MAX_AUDIO_BYTES - len(self.pcm)
         self.pcm.extend(data[:remaining])
 
-    def append_turn(self, speaker: str, text: str | None, interrupted: bool = False) -> None:
-        if not text or not self.remaining_text_bytes or len(self.turns) >= 120:
+    def append_turn(self, speaker: str, text: str | None, interrupted: bool = False,
+                    end_ms: int | None = None) -> None:
+        start = self.starts.pop(speaker, None)
+        if not text or not text.strip():
             return
-        text = text.strip()[:1000]
-        if not text:
+        if not self.remaining_text_bytes or len(self.turns) >= 600:
+            if self.turns:
+                self.turns[-1]["partial"] = True
             return
-        content = text.encode()[:self.remaining_text_bytes].decode(errors="ignore")
-        if content:
-            self.remaining_text_bytes -= len(content.encode())
-            self.turns.append({"speaker": speaker, "text": content, "interrupted": interrupted})
+        raw = text.strip().replace("\x00", "")
+        content = raw[:4000].encode()[:self.remaining_text_bytes].decode(errors="ignore")
+        if not content:
+            if self.turns:
+                self.turns[-1]["partial"] = True
+            return
+        self.remaining_text_bytes -= len(content.encode())
+        turn = {"speaker": speaker, "text": content, "interrupted": interrupted, "captured": True}
+        if start is not None and end_ms is not None and start < end_ms:
+            turn.update(startMs=start, endMs=end_ms)
+        if raw != content:
+            turn["partial"] = True
+        self.turns.append(turn)
+
+    def chunks(self) -> list[list[dict]]:
+        # Leave room for the signed event envelope, including escaped JSON.
+        chunks: list[list[dict]] = []
+        size = 0
+        for turn in self.turns:
+            length = len(json.dumps(turn, ensure_ascii=False).encode()) + 1
+            if not chunks or size + length > 60_000:
+                chunks.append([])
+                size = 0
+            chunks[-1].append(turn)
+            size += length
+        return chunks
 
     def wav(self) -> bytes:
         if not self.pcm:
@@ -55,11 +87,22 @@ class CallCapture:
         return output.getvalue()
 
 
+_credential_lock = Lock()
+
+
+@lru_cache(maxsize=1)
+def local_credentials():
+    credentials, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/devstorage.read_write"])
+    return credentials
+
+
 def local_storage_headers() -> dict[str, str]:
     # Local development uses gcloud ADC. Never persist a service-account key.
     try:
-        credentials, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/devstorage.read_write"])
-        credentials.refresh(Request())
+        with _credential_lock:
+            credentials = local_credentials()
+            if not credentials.valid:
+                credentials.refresh(Request())
     except GoogleAuthError as error:
         raise ValueError("Local storage authentication unavailable") from error
     if not credentials.token:

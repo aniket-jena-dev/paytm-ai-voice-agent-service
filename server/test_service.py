@@ -3,9 +3,9 @@ import hashlib
 import hmac
 import json
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from dataclasses import replace
 from time import monotonic
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
@@ -26,6 +26,7 @@ from pipecat.transcriptions.language import Language
 from pipecat.utils.errors import ErrorCategory
 
 from bot import BilingualSpeech, RehearsalTTS, provider_error_ends_call
+from outbox import Outbox
 from recordings import CallCapture, recording_key
 from service import CLOUDFLARE_TLS_TURN, Session, Sessions, create_app
 from settings import Provision, Settings
@@ -62,6 +63,31 @@ def payload():
 
 
 class ContractTests(unittest.TestCase):
+    def test_no_cartesia(self):
+        settings = replace(SETTINGS, cartesia_key="", cartesia_voice_id="")
+        with TestClient(create_app(settings)) as client:
+            presets = client.get("/v1/test-presets", headers=HEADERS).json()
+            self.assertEqual(presets["tts"]["provider"], "deepgram")
+            request = payload()
+            self.assertFalse(settings.supports(Provision.model_validate(request).agent))
+            request["agent"]["tts"] = presets["tts"]
+            self.assertTrue(settings.supports(Provision.model_validate(request).agent))
+
+    def test_long_bilingual_capture(self):
+        capture = CallCapture()
+        for i in range(135):
+            capture.starts["caller"] = i * 500
+            capture.append_turn("caller", "हिंदी English " * 50, i % 2 == 0, i * 500 + 300)
+        chunks = capture.chunks()
+        self.assertGreater(len(chunks), 1)
+        self.assertEqual(sum(map(len, chunks)), 135)
+        self.assertEqual(capture.turns[-1]["startMs"], 67000)
+        self.assertTrue(capture.turns[-1]["interrupted"])
+        for chunk in chunks:
+            self.assertLess(len(json.dumps(chunk, ensure_ascii=False).encode()), 64000)
+        capture.append_turn("agent", "x"*5000)
+        self.assertTrue(capture.turns[-1]["partial"])
+
     def setUp(self):
         self.patcher = patch("service.httpx.AsyncClient.post", new_callable=AsyncMock)
         self.callback = self.patcher.start()
@@ -93,10 +119,15 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(self.client.post(SESSIONS, json=config, headers=HEADERS).status_code, 422)
 
     def test_local_bucket_uses_adc(self):
-        from recordings import storage_headers
+        from recordings import local_credentials, storage_headers
+        local_credentials.cache_clear()
+        self.addCleanup(local_credentials.cache_clear)
         with patch.dict("os.environ", {"K_SERVICE": ""}), patch("recordings.google.auth.default") as adc:
-            credentials = adc.return_value = (unittest.mock.Mock(token="example"), None)
+            credentials = adc.return_value = (unittest.mock.Mock(token="example", valid=False), None)
             self.assertEqual(asyncio.run(storage_headers(AsyncMock())), {"Authorization": "Bearer example"})
+            credentials[0].valid = True
+            self.assertEqual(asyncio.run(storage_headers(AsyncMock())), {"Authorization": "Bearer example"})
+            adc.assert_called_once()
             credentials[0].refresh.assert_called_once()
 
     def test_local_playback_and_provider_catalog(self):
@@ -348,6 +379,46 @@ class BilingualTests(unittest.IsolatedAsyncioTestCase):
 
 
 class CallbackTests(unittest.IsolatedAsyncioTestCase):
+    async def test_restart_recovers_only_unacknowledged_events(self):
+        objects = {}
+
+        def storage(request):
+            if request.method == "POST":
+                objects[request.url.params["name"]] = request.content
+                return httpx.Response(200)
+            if "prefix" in request.url.params:
+                prefix = request.url.params["prefix"]
+                return httpx.Response(200, json={"items": [{"name": n} for n in objects if n.startswith(prefix)]})
+            return httpx.Response(200, content=objects[request.url.path.split("/o/")[1]])
+
+        with patch("outbox.storage_headers", AsyncMock(return_value={})):
+            async with httpx.AsyncClient(transport=httpx.MockTransport(storage)) as client:
+                first = Outbox(client, "private", "test-secret", SETTINGS.callback)
+                body = json.dumps({"id": str(uuid4()), "sample": "private speech"}).encode()
+                key = await first.defer(body)
+                assert key
+                self.assertNotIn(b"private speech", objects[key])
+                restarted = Outbox(client, "private", "test-secret", SETTINGS.callback)
+                self.assertEqual([pair async for pair in restarted.pending()], [(key, body)])
+                await restarted.ack(key)
+                self.assertEqual([pair async for pair in restarted.pending()], [])
+
+    async def test_disconnect_error_does_not_drop_artifacts(self):
+        async def run(*args, **kwargs):
+            kwargs["capture"].append_turn("agent", "Test")
+        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200))) as client:
+            sessions = Sessions(replace(SETTINGS, recordings_bucket="private"), client)
+            session = Session(Provision.model_validate({**payload(), "capture": True}))
+            sessions.connected(session)
+            peer = AsyncMock()
+            peer.disconnect.side_effect = RuntimeError("closed")
+            with patch("service.run_bot", run), patch.object(sessions, "queue_event") as events:
+                await sessions.run(session, peer)
+            self.assertTrue(events.call_args.kwargs["artifacts"]["recordingFailed"])
+            self.assertEqual(events.call_args.kwargs["artifacts"]["transcript"][0]["text"], "Test")
+            if session.delivery:
+                await session.delivery
+
     async def test_artifacts_are_published_after_the_terminal_event(self):
         events = []
 
@@ -384,7 +455,7 @@ class CallbackTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(request.headers["x-pai-signature"], "sha256=" + signature)
             self.assertEqual(str(request.url), SETTINGS.callback)
             attempts.append(json.loads(request.content))
-            return httpx.Response(503 if len(attempts) == 1 else 200)
+            return httpx.Response(429 if len(attempts) == 1 else 200, headers={"retry-after": "0"})
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
             sessions = Sessions(SETTINGS, client)

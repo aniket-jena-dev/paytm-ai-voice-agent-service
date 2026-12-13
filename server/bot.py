@@ -15,6 +15,7 @@ from socket import AF_INET
 import aiohttp
 from pipecat.audio.vad.silero import SileroVADAnalyzer
 from pipecat.frames.frames import (
+    BotStartedSpeakingFrame,
     ErrorFrame,
     Frame,
     LLMFullResponseStartFrame,
@@ -23,6 +24,7 @@ from pipecat.frames.frames import (
     TTSAudioRawFrame,
     TTSSpeakFrame,
     TTSUpdateSettingsFrame,
+    UserStartedSpeakingFrame,
 )
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineParams, PipelineWorker
@@ -36,9 +38,9 @@ from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.services.cartesia.tts import CartesiaHttpTTSService, CartesiaTTSService
 from pipecat.services.deepgram.stt import DeepgramSTTService
 from pipecat.services.google.llm import GoogleLLMService
+from pipecat.services.google.tts import GeminiTTSService, GoogleTTSService
 from pipecat.services.settings import TTSSettings
 from pipecat.services.tts_service import TTSService
-from pipecat.services.google.tts import GeminiTTSService, GoogleTTSService
 from pipecat.transcriptions.language import Language
 from pipecat.transports.base_transport import TransportParams
 from pipecat.transports.smallwebrtc.connection import SmallWebRTCConnection
@@ -51,8 +53,8 @@ from pipecat.utils.errors import ErrorCategory, classify_http_status_code
 from pipecat.workers.runner import WorkerRunner
 
 from recordings import SAMPLE_RATE, CallCapture
-from speech import FirstPhrase, ReplyTiming, speech_pcm
 from settings import DEEPGRAM_VOICES, LANGUAGES, Agent, LanguageCode, Rehearsal, Settings
+from speech import FirstPhrase, ReplyTiming, speech_pcm
 
 PAI_POLICY = (
     "You are a PAI simulation assistant. Disclose that you are an AI when asked. "
@@ -297,7 +299,15 @@ async def run_bot(
         speech_processors.append(FirstPhrase())
     audio = None
     if capture is not None and capture.record_audio:
-        audio = AudioBufferProcessor(
+        class TimedRecorder(AudioBufferProcessor):
+            async def process_frame(self, frame: Frame, direction: FrameDirection):
+                if isinstance(frame, (BotStartedSpeakingFrame, UserStartedSpeakingFrame)):
+                    speaker = "agent" if isinstance(frame, BotStartedSpeakingFrame) else "caller"
+                    # Measure on the PCM timeline, including reconnects and silence padding.
+                    capture.starts[speaker] = capture.position(self.merge_audio_buffers())
+                await super().process_frame(frame, direction)
+
+        audio = TimedRecorder(
             sample_rate=SAMPLE_RATE, num_channels=2, buffer_size=SAMPLE_RATE * 2 * 5,
             auto_start_recording=True,
         )
@@ -307,13 +317,16 @@ async def run_bot(
             capture.append_audio(pcm)
 
     if capture is not None:
+        def position():
+            return capture.position(audio.merge_audio_buffers()) if audio else None
+
         @user.event_handler("on_user_turn_stopped")
         async def on_user_turn_stopped(_aggregator, _strategy, message):
-            capture.append_turn("caller", message.content)
+            capture.append_turn("caller", message.content, end_ms=position())
 
         @assistant.event_handler("on_assistant_turn_stopped")
         async def on_assistant_turn_stopped(_aggregator, message):
-            capture.append_turn("agent", message.content, message.interrupted)
+            capture.append_turn("agent", message.content, message.interrupted, position())
 
     worker = PipelineWorker(
         Pipeline([transport.input(), stt, user, llm, *speech_processors, tts, ReplyTiming(), transport.output(),
