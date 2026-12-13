@@ -13,7 +13,6 @@ from contextlib import aclosing
 from socket import AF_INET
 
 import aiohttp
-from google.genai.types import HttpOptions
 from pipecat.audio.vad.silero import SileroVADAnalyzer
 from pipecat.audio.vad.vad_analyzer import VADParams
 from pipecat.frames.frames import (
@@ -244,12 +243,8 @@ def campaign_model(
             "The source and any prior enquiry are unverified. Deliver the opening first. "
             "If a product interest is known, ask only about that product in the opening."
         )
-    # A second request during a slow turn can restart the same long wait.
-    # Bound the stream without replaying the caller's request.
     return GoogleLLMService(
         api_key=api_key,
-        http_options=HttpOptions(timeout=13_000),
-        stream_idle_timeout_secs=12.0,
         settings=GoogleLLMService.Settings(
             model=model,
             system_instruction=(
