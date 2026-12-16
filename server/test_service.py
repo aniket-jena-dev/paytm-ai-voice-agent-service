@@ -12,7 +12,7 @@ from uuid import uuid4
 
 import aiohttp
 import httpx
-from aiortc import AudioStreamTrack, RTCPeerConnection, RTCSessionDescription
+from aiortc import AudioStreamTrack, RTCConfiguration, RTCPeerConnection, RTCSessionDescription
 from fastapi.testclient import TestClient
 from pipecat.frames.frames import (
     ErrorFrame,
@@ -46,7 +46,7 @@ from bot import (
 )
 from outbox import Outbox
 from recordings import CallCapture, recording_key
-from service import CLOUDFLARE_TLS_TURN, Session, Sessions, create_app
+from service import CLOUDFLARE_TLS_TURN, Session, Sessions, create_app, disconnect_peer
 from settings import Provision, Settings
 
 SETTINGS = Settings(
@@ -111,7 +111,8 @@ class ContractTests(unittest.TestCase):
         self.callback = self.patcher.start()
         self.addCleanup(self.patcher.stop)
         self.callback.return_value = httpx.Response(200)
-        self.client = TestClient(create_app(SETTINGS))
+        self.app = create_app(SETTINGS)
+        self.client = TestClient(self.app)
         self.client.__enter__()
         self.addCleanup(self.client.__exit__, None, None, None)
 
@@ -278,6 +279,28 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(self.client.delete(endpoint, headers=HEADERS).status_code, 204)
         self.assertEqual(self.client.delete(endpoint, headers=HEADERS).status_code, 204)
         self.assertEqual(self.client.post(SESSIONS, json=data, headers=HEADERS).status_code, 409)
+        sessions: Sessions = self.app.state.sessions
+        self.assertFalse(sessions.records, "Ended calls must not retain the original agent prompt")
+        token = first.json()["token"]
+        for supplied, status in [(token, 409), ("unrelated", 401)]:
+            response = self.client.post(
+                endpoint + "/offer", json={"type": "offer", "sdp": "invalid"},
+                headers={"Authorization": "Bearer " + supplied, "Origin": SETTINGS.pai_origin},
+            )
+            self.assertEqual(response.status_code, status)
+
+    def test_failed_offer_disconnect_preserves_error(self):
+        data = payload()
+        token = self.client.post(SESSIONS, json=data, headers=HEADERS).json()["token"]
+        peer = AsyncMock()
+        peer.disconnect.side_effect = RuntimeError("peer already closed")
+        with patch("service.SmallWebRTCConnection", return_value=peer):
+            response = self.client.post(
+                f"{SESSIONS}/{data['callId']}/offer", json={"type": "offer", "sdp": "invalid"},
+                headers={"Authorization": "Bearer " + token, "Origin": SETTINGS.pai_origin},
+            )
+        self.assertEqual(response.status_code, 422)
+        peer.disconnect.assert_awaited_once()
 
     def test_origin_and_single_offer(self):
         data = payload()
@@ -294,7 +317,8 @@ class ContractTests(unittest.TestCase):
         async def negotiate():
             data = payload()
             provisioned = self.client.post(SESSIONS, json=data, headers=HEADERS).json()
-            browser = RTCPeerConnection()
+            # Restrict ICE to host candidates. No public STUN during the local test.
+            browser = RTCPeerConnection(RTCConfiguration(iceServers=[]))
             browser.addTrack(AudioStreamTrack())
             try:
                 await browser.setLocalDescription(await browser.createOffer())
@@ -445,6 +469,129 @@ class BilingualTests(unittest.IsolatedAsyncioTestCase):
 
 
 class CallbackTests(unittest.IsolatedAsyncioTestCase):
+    async def test_stalled_peer_cleanup_is_bounded(self):
+        cancelled = asyncio.Event()
+
+        async def stall():
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.set()
+
+        peer = AsyncMock()
+        peer.disconnect.side_effect = stall
+        with patch("service.PEER_CLOSE_SECONDS", 0.02):
+            await asyncio.wait_for(disconnect_peer(peer), timeout=1)
+        self.assertTrue(cancelled.is_set())
+
+    async def test_shutdown_drains_late_artifacts_before_closing_client(self):
+        delivered = []
+
+        async def send(request):
+            await asyncio.sleep(0.02)
+            delivered.append(json.loads(request.content)["type"])
+            return httpx.Response(200)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(send)) as client:
+            sessions = Sessions(SETTINGS, client)
+            session = Session(Provision.model_validate({**payload(), "transcriptOnly": True}))
+            sessions.records[session.provision.callId] = session
+            sessions.connected(session)
+
+            async def capture_on_stop():
+                await session.stop.wait()
+                capture = CallCapture(record_audio=False)
+                capture.append_turn("agent", "Goodbye")
+                await sessions.publish_artifacts(session, capture, None)
+
+            sessions.spawn(capture_on_stop())
+            await sessions.shutdown()
+            self.assertEqual(delivered, ["connected", "cancelled", "artifacts"])
+            self.assertFalse(sessions.tasks)
+
+    async def test_shutdown_checkpoints_queued_events_even_during_retry(self):
+        waiting = asyncio.Event()
+
+        async def stalled(request):
+            waiting.set()
+            return await asyncio.Future[httpx.Response]()
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(stalled)) as client:
+            sessions = Sessions(SETTINGS, client)
+            sessions.outbox = AsyncMock(spec=Outbox)
+            session = Session(Provision.model_validate(payload()))
+            sessions.records[session.provision.callId] = session
+            sessions.connected(session)
+            await asyncio.wait_for(waiting.wait(), 1)
+            await sessions.shutdown(grace_seconds=0.02)
+            events = [json.loads(call.args[0]) for call in sessions.outbox.defer.await_args_list]
+            self.assertCountEqual([event["type"] for event in events], ["connected", "cancelled"])
+            self.assertEqual(len({event["id"] for event in events}), 2)
+            self.assertFalse(sessions.tasks)
+
+    async def test_shutdown_skips_events_already_checkpointed_on_retry(self):
+        saved = asyncio.Event()
+
+        async def defer(body):
+            saved.set()
+            return json.loads(body)["id"]
+
+        response = httpx.Response(503, headers={"retry-after": "120"})
+        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: response)) as client:
+            sessions = Sessions(SETTINGS, client)
+            sessions.outbox = AsyncMock(spec=Outbox)
+            sessions.outbox.defer.side_effect = defer
+            session = Session(Provision.model_validate(payload()))
+            sessions.finish(session, "completed", "Test finished")
+            await asyncio.wait_for(saved.wait(), 1)
+            await sessions.shutdown(grace_seconds=0.02)
+            sessions.outbox.defer.assert_awaited_once()
+            self.assertFalse(sessions.tasks)
+
+    async def test_interrupted_recording_upload_preserves_transcript(self):
+        uploading = asyncio.Event()
+        capture = CallCapture()
+        capture.append_turn("agent", "Goodbye")
+        capture.append_audio(b"\x00" * 8)
+
+        async def stall(*args):
+            uploading.set()
+            await asyncio.Future()
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200))) as client:
+            sessions = Sessions(SETTINGS, client)
+            sessions.outbox = AsyncMock(spec=Outbox)
+            session = Session(Provision.model_validate({**payload(), "capture": True}))
+            with patch("service.upload_recording", stall):
+                sessions.spawn(sessions.publish_artifacts(session, capture, "private"))
+                await asyncio.wait_for(uploading.wait(), 1)
+                self.assertFalse(capture.pcm)
+                await sessions.shutdown(grace_seconds=0.02)
+            sessions.outbox.defer.assert_awaited_once()
+            event = json.loads(sessions.outbox.defer.await_args.args[0])
+            self.assertEqual(event["transcript"][0]["text"], "Goodbye")
+            self.assertTrue(event["recordingFailed"])
+            self.assertNotIn("recordingObjectKey", event)
+            self.assertFalse(sessions.tasks)
+
+    async def test_unexpected_callback_error_does_not_block_terminal_event(self):
+        events = []
+
+        def fail_first(request):
+            events.append(json.loads(request.content)["type"])
+            if len(events) == 1:
+                raise RuntimeError("unexpected failure")
+            return httpx.Response(200)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(fail_first)) as client:
+            sessions = Sessions(SETTINGS, client)
+            session = Session(Provision.model_validate(payload()))
+            sessions.connected(session)
+            sessions.finish(session, "completed", "Operator ended the test")
+            assert session.delivery is not None
+            await session.delivery
+            self.assertEqual(events, ["connected", "completed"])
+
     async def test_restart_recovers_only_unacknowledged_events(self):
         objects = {}
 
@@ -540,8 +687,15 @@ class CallbackTests(unittest.IsolatedAsyncioTestCase):
         async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200))) as client:
             sessions = Sessions(SETTINGS, client)
             session = Session(Provision.model_validate(payload()), deadline=monotonic() - 1)
-            sessions.expire(session.provision.callId, session)
+            call_id = session.provision.callId
+            sessions.records[call_id] = session
+            sessions.expire_due()
             self.assertTrue(session.terminal)
             self.assertTrue(session.stop.is_set())
+            self.assertNotIn(call_id, sessions.records)
+            self.assertIn(call_id, sessions.ended)
             assert session.delivery is not None
             await session.delivery
+            with patch("service.monotonic", return_value=sessions.ended[call_id].deadline):
+                sessions.expire_due()
+            self.assertNotIn(call_id, sessions.ended)

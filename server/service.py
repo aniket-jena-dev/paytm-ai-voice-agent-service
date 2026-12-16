@@ -44,6 +44,7 @@ MEDIA_SECONDS = 600
 RETAIN_SECONDS = 900
 MAX_ACTIVE = 4
 MAX_SESSIONS = 100
+PEER_CLOSE_SECONDS = 4
 EventKind = Literal["connected", "completed", "failed", "cancelled", "artifacts"]
 CLOUDFLARE_TLS_TURN = "turns:turn.cloudflare.com:443?transport=tcp"
 
@@ -67,6 +68,14 @@ def has_token(request: Request, expected: str) -> bool:
     return secrets.compare_digest(value, ("Bearer " + expected).encode())
 
 
+async def disconnect_peer(peer: SmallWebRTCConnection):
+    try:
+        async with asyncio.timeout(PEER_CLOSE_SECONDS):
+            await peer.disconnect()
+    except Exception as error:
+        logger.warning("Peer cleanup failed ({})", type(error).__name__)
+
+
 Payload = TypeVar("Payload", bound=BaseModel)
 
 
@@ -84,7 +93,7 @@ async def read_payload(request: Request, model: type[Payload], max_size: int) ->
 
 @dataclass
 class Session:
-    provision: Provision
+    provision: Provision = field(repr=False)
     token: str = field(default_factory=lambda: secrets.token_urlsafe(32), repr=False)
     expires_at: datetime = field(
         default_factory=lambda: datetime.now(UTC) + timedelta(seconds=TOKEN_SECONDS),
@@ -98,6 +107,16 @@ class Session:
     relay: asyncio.Task[IceServer] | None = field(default=None, repr=False)
 
 
+@dataclass(frozen=True, slots=True)
+class EndedSession:
+    deadline: float
+    token_digest: bytes = field(repr=False)
+
+    def matches(self, request: Request) -> bool:
+        value = request.headers.get("authorization", "").encode()
+        return secrets.compare_digest(hashlib.sha256(value).digest(), self.token_digest)
+
+
 class Sessions:
     def __init__(self, settings: Settings, client: httpx.AsyncClient,
                  speech_pool: aiohttp.BaseConnector | None = None):
@@ -107,7 +126,10 @@ class Sessions:
         self.outbox = (Outbox(client, settings.recordings_bucket, settings.webhook_secret, settings.callback)
                        if settings.recordings_bucket and os.getenv("K_SERVICE") else None)
         self.records: dict[UUID, Session] = {}
+        self.ended: dict[UUID, EndedSession] = {}
         self.tasks: set[asyncio.Task] = set()
+        self.unsaved: set[bytes] = set()
+        self.checkpoint_only = False
 
     async def cloudflare_relay(self, key_id: str, key_secret: str) -> IceServer:
         response = await self.client.post(
@@ -135,6 +157,39 @@ class Sessions:
         task.add_done_callback(self.tasks.discard)
         return task
 
+    async def shutdown(self, grace_seconds: float = 6):
+        for session in list(self.records.values()):
+            self.finish(session, "cancelled", "Voice service stopped")
+
+        # Closing a pipeline may enqueue more work (recording, transcript).
+        # Share one deadline across generations of tasks.
+        deadline = monotonic() + grace_seconds
+        while self.tasks and (remaining := deadline - monotonic()) > 0:
+            await asyncio.wait(tuple(self.tasks), timeout=remaining)
+        if not self.tasks:
+            return
+
+        self.checkpoint_only = True
+        pending = tuple(self.tasks)
+        for task in pending:
+            task.cancel()
+        _, stalled = await asyncio.wait(pending, timeout=1)
+        if stalled:
+            logger.warning("{} voice tasks still stopping", len(stalled))
+            for task in stalled:
+                task.cancel()
+
+        # A callback may still have been waiting for the previous one to send.
+        # Persist the original event IDs and payloads before closing HTTP.
+        if self.outbox and self.unsaved:
+            try:
+                async with asyncio.timeout(2):
+                    await asyncio.gather(*(self.outbox.defer(body) for body in self.unsaved))
+            except TimeoutError:
+                logger.warning("Out of time checkpointing voice callbacks")
+            finally:
+                self.unsaved.clear()
+
     def queue_event(self, session: Session, kind: EventKind, outcome: str | None = None,
                     artifacts: dict[str, object] | None = None):
         event_id = uuid4()
@@ -150,12 +205,23 @@ class Sessions:
         if artifacts:
             data.update(artifacts)
         body = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()
+        if self.outbox:
+            self.unsaved.add(body)
+        if self.checkpoint_only:
+            return
         previous = session.delivery
 
         async def deliver():
             if previous is not None:
                 await previous
-            await self.send_event(body)
+            try:
+                await self.send_event(body)
+            except Exception as error:
+                # Keep a failed callback from breaking all later events on this call.
+                logger.warning("Event {} failed ({})", event_id, type(error).__name__)
+                if self.outbox and body in self.unsaved:
+                    await self.outbox.defer(body)
+            self.unsaved.discard(body)
 
         session.delivery = self.spawn(deliver())
 
@@ -182,6 +248,8 @@ class Sessions:
                 pass
             if self.outbox and not saved:
                 saved = await self.outbox.defer(body)
+                if saved:
+                    self.unsaved.discard(body)
         logger.warning("PAI did not acknowledge event {}", json.loads(body)["id"])
 
     async def recover_events(self):
@@ -205,7 +273,13 @@ class Sessions:
         if session.terminal:
             return
         session.terminal = True
-        session.deadline = monotonic() + RETAIN_SECONDS
+        # Keep the replay check without retaining the prompt or TURN credentials.
+        call_id = session.provision.callId
+        self.records.pop(call_id, None)
+        self.ended[call_id] = EndedSession(
+            monotonic() + RETAIN_SECONDS,
+            hashlib.sha256(("Bearer " + session.token).encode()).digest(),
+        )
         session.stop.set()
         self.queue_event(session, kind, outcome)
 
@@ -236,9 +310,8 @@ class Sessions:
             self.finish(session, "failed", "Voice pipeline failed")
         finally:
             try:
-                await asyncio.wait_for(peer.disconnect(), timeout=4)
-            except Exception as error:
-                logger.warning("Peer cleanup failed ({})", type(error).__name__)
+                if not self.checkpoint_only:
+                    await disconnect_peer(peer)
             finally:
                 if capture is not None and session.started is not None:
                     await self.publish_artifacts(session, capture, bucket)
@@ -253,7 +326,10 @@ class Sessions:
                 self.queue_event(session, "artifacts", artifacts={
                     "transcript": chunk, "part": index, "parts": len(chunks),
                 })
-        wav = capture.wav()
+        wav = capture.wav() if not self.checkpoint_only else b""
+        # The pipeline has stopped. Release up to 38.4 MB of raw audio while
+        # uploading the finalized WAV to storage.
+        capture.pcm.clear()
         if wav and capture.record_audio and (bucket or self.settings.local_recordings):
             key = recording_key(session.provision.callId)
             try:
@@ -268,6 +344,10 @@ class Sessions:
 
                     await asyncio.to_thread(save)
                 artifacts["recordingObjectKey"] = key
+            except asyncio.CancelledError:
+                artifacts["recordingFailed"] = True
+                self.queue_event(session, "artifacts", artifacts=artifacts)
+                raise
             except (httpx.HTTPError, ValueError, KeyError, OSError) as error:
                 logger.warning("Recording storage failed for {} ({})",
                                session.provision.callId, type(error).__name__)
@@ -276,23 +356,29 @@ class Sessions:
         if artifacts:
             self.queue_event(session, "artifacts", artifacts=artifacts)
 
-    def expire(self, call_id: UUID, session: Session):
-        if monotonic() < session.deadline:
+    def expire(self, session: Session):
+        if session.terminal or monotonic() < session.deadline:
             return
-        if session.terminal:
-            self.records.pop(call_id, None)
-        elif session.started is not None:
+        if session.started is not None:
             self.finish(session, "completed", "Test call reached its time limit")
         elif session.offered:
             self.finish(session, "failed", "Browser audio did not connect")
         else:
             self.finish(session, "cancelled", "Test credential expired")
 
+    def expire_due(self):
+        # Keep references to active sessions out of the long-lived sleep loop.
+        for session in list(self.records.values()):
+            self.expire(session)
+        now = monotonic()
+        for call_id, entry in list(self.ended.items()):
+            if entry.deadline <= now:
+                del self.ended[call_id]
+
     async def sweep(self):
         while True:
             await asyncio.sleep(1)
-            for call_id, session in list(self.records.items()):
-                self.expire(call_id, session)
+            self.expire_due()
 
 
 def selector_loop() -> asyncio.AbstractEventLoop:
@@ -328,13 +414,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             finally:
                 sweeper.cancel()
                 await asyncio.gather(sweeper, return_exceptions=True)
-                for session in sessions.records.values():
-                    sessions.finish(session, "cancelled", "Voice service stopped")
-                if sessions.tasks:
-                    _, pending = await asyncio.wait(sessions.tasks, timeout=8)
-                    for task in pending:
-                        task.cancel()
-                    await asyncio.gather(*pending, return_exceptions=True)
+                await sessions.shutdown()
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(
@@ -394,14 +474,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(503, "Call recording storage is unavailable")
 
         sessions: Sessions = request.app.state.sessions
+        if payload.callId in sessions.ended:
+            raise HTTPException(409, "Test session already used")
         session = sessions.records.get(payload.callId)
         if session is not None:
-            sessions.expire(payload.callId, session)
+            sessions.expire(session)
             if session.provision != payload or session.offered or session.terminal:
                 raise HTTPException(409, "Test session already used")
         else:
-            active = sum(not entry.terminal for entry in sessions.records.values())
-            if active >= MAX_ACTIVE or len(sessions.records) >= MAX_SESSIONS:
+            active = len(sessions.records)
+            if active >= MAX_ACTIVE or active + len(sessions.ended) >= MAX_SESSIONS:
                 raise HTTPException(503, "Voice test capacity reached")
             session = Session(payload)
             sessions.records[payload.callId] = session
@@ -436,10 +518,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(403, "Unrecognized browser origin")
         sessions: Sessions = request.app.state.sessions
         session = sessions.records.get(call_id)
+        ended = sessions.ended.get(call_id)
+        if ended is not None and ended.matches(request):
+            raise HTTPException(409, "Test credential already used or expired")
         if session is None or not has_token(request, session.token):
             raise HTTPException(401, "Invalid test credential")
         payload = await read_payload(request, Offer, 136 * 1024)
-        sessions.expire(call_id, session)
+        sessions.expire(session)
         if session.offered or session.terminal:
             raise HTTPException(409, "Test credential already used or expired")
 
@@ -469,7 +554,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(422, "Could not negotiate browser audio") from error
         finally:
             if not accepted:
-                await peer.disconnect()
+                await disconnect_peer(peer)
         sessions.spawn(sessions.run(session, peer))
         response.headers["cache-control"] = "no-store"
         return {"type": answer["type"], "sdp": answer["sdp"]}

@@ -424,10 +424,9 @@ async def run_bot(
 
     async def watch_stop():
         await stop.wait()
-        try:
-            await connection.disconnect()
-        finally:
-            await runner.cancel()
+        # Cancellation also tears down the transport. A stalled peer must not
+        # keep provider streams running while we wait for WebRTC to close.
+        await runner.cancel()
 
     async with TaskGroup() as tasks:
         watcher = tasks.create_task(watch_stop())
