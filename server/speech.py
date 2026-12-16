@@ -29,16 +29,23 @@ from pipecat.utils.text.base_text_aggregator import TextType
 class FirstPhrase(FrameProcessor):
     """Start HTTP synthesis on a natural first pause, then use Pipecat's aggregator."""
 
-    def __init__(self):
+    def __init__(self, *, hindi: bool = False, opening: bool = False):
         super().__init__(enable_direct_mode=True)
         self.pending: str | None = None
+        self.hindi = hindi
+        self.opening = opening
 
     def generation_failed(self, *, recoverable: bool, hindi: bool):
         if self.pending is None:
             # Already interrupted, or the first phrase has gone to synthesis.
             return
         self.pending = None
-        if recoverable:
+        if recoverable and self.opening:
+            self.pending = (
+                "हेलो, मैं PAI की AI असिस्टेंट हूँ। अभी बात कर सकते हैं?"
+                if hindi else "Hi, I'm PAI's AI assistant. Is now a good time to talk?"
+            )
+        elif recoverable:
             self.pending = (
                 "सॉरी, मेरी तरफ़ से थोड़ी दिक्कत हुई। एक बार फिर से बोलेंगे?"
                 if hindi else "Sorry, I had a technical issue. Could you repeat that?"
@@ -48,6 +55,9 @@ class FirstPhrase(FrameProcessor):
         await super().process_frame(frame, direction)
         if isinstance(frame, (InterruptionFrame, CancelFrame)):
             self.pending = None
+            self.opening = False
+        elif isinstance(frame, UserStartedSpeakingFrame):
+            self.opening = False
         elif direction == FrameDirection.DOWNSTREAM:
             if isinstance(frame, LLMFullResponseStartFrame):
                 self.pending = None if frame.skip_tts else ""
@@ -72,7 +82,13 @@ class FirstPhrase(FrameProcessor):
                     text = rest
                 frame = LLMTextFrame(text)
             elif isinstance(frame, (LLMFullResponseEndFrame, EndFrame, LLMTextFrame, AggregatedTextFrame)):
+                # A successful stream can end with usage metadata but no speech.
+                # None denotes an interrupted, skipped or already spoken reply.
+                if isinstance(frame, LLMFullResponseEndFrame) and self.pending is not None and not self.pending.strip():
+                    self.generation_failed(recoverable=True, hindi=self.hindi)
                 buffered, self.pending = self.pending, None
+                if isinstance(frame, LLMFullResponseEndFrame):
+                    self.opening = False
                 if buffered:
                     await self.push_frame(LLMTextFrame(buffered), direction)
         await self.push_frame(frame, direction)

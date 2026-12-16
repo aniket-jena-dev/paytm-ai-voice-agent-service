@@ -7,7 +7,7 @@
 """Create an isolated Pipecat cascade from a saved PAI agent draft."""
 
 import re
-from asyncio import Event, TaskGroup
+from asyncio import Event, TaskGroup, get_running_loop, timeout_at
 from collections.abc import AsyncGenerator, Callable
 from contextlib import aclosing
 from socket import AF_INET
@@ -222,6 +222,30 @@ def provider_error_ends_call(frame: ErrorFrame) -> bool:
     )
 
 
+class VoiceGoogleLLMService(GoogleLLMService):
+    """Bound time to the first spoken text, including the initial HTTP request."""
+
+    first_text_timeout = 6.0
+
+    async def _stream_response(self, context: LLMContext):
+        # Pipecat's idle timeout starts after open_stream() returns. The
+        # connection itself and thought-only chunks can otherwise stall a turn.
+        async with aclosing(super()._stream_response(context)) as stream:
+            deadline = get_running_loop().time() + self.first_text_timeout
+            while True:
+                async with timeout_at(deadline):
+                    chunk = await anext(stream, None)
+                if chunk is None:
+                    return
+                if deadline is not None and any(
+                    part.text and part.text.strip() and not part.thought
+                    for candidate in chunk.candidates or [] if candidate.content
+                    for part in candidate.content.parts or []
+                ):
+                    deadline = None
+                yield chunk
+
+
 def campaign_model(
     api_key: str, model: str, prompt: str, locale: LanguageCode, rehearsal: Rehearsal | None,
 ) -> GoogleLLMService:
@@ -243,8 +267,11 @@ def campaign_model(
             "The source and any prior enquiry are unverified. Deliver the opening first. "
             "If a product interest is known, ask only about that product in the opening."
         )
-    return GoogleLLMService(
+    return VoiceGoogleLLMService(
         api_key=api_key,
+        # A stalled voice turn needs a spoken recovery before the caller gives up.
+        # Do not race another generation or retry a partial answer.
+        stream_idle_timeout_secs=5.0,
         settings=GoogleLLMService.Settings(
             model=model,
             system_instruction=(
@@ -329,19 +356,19 @@ async def run_bot(
     if bilingual:
         locale = BilingualSpeech(language, deepgram_voices, provider=agent.tts.provider, voice=agent.tts.voice)
         speech_processors.append(locale)
-    if deepgram_voices:
-        phrase = FirstPhrase()
-        speech_processors.append(phrase)
+    # All synthesis providers need the same recovery path, including Chirp.
+    phrase = FirstPhrase(hindi=language == Language.HI_IN, opening=bool(rehearsal))
+    speech_processors.append(phrase)
 
-        @llm.event_handler("on_error")
-        async def on_generation_error(_llm, frame: ErrorFrame):
-            # Pipecat sends a response end even after a stream timeout.
-            # Never flush an unfinished answer as if the model completed it.
-            active_language = locale.language if locale else language
-            phrase.generation_failed(
-                recoverable=not provider_error_ends_call(frame),
-                hindi=active_language == Language.HI_IN,
-            )
+    @llm.event_handler("on_error")
+    async def on_generation_error(_llm, frame: ErrorFrame):
+        # Pipecat sends a response end even after a stream timeout.
+        # Never flush an unfinished answer as if the model completed it.
+        active_language = locale.language if locale else language
+        phrase.generation_failed(
+            recoverable=not provider_error_ends_call(frame),
+            hindi=active_language == Language.HI_IN,
+        )
     audio = None
     if capture is not None and capture.record_audio:
         class TimedRecorder(AudioBufferProcessor):
@@ -377,6 +404,8 @@ async def run_bot(
 
     @llm.event_handler("on_before_push_frame")
     async def on_llm_output(_llm, frame):
+        if isinstance(frame, LLMFullResponseStartFrame) and locale:
+            phrase.hindi = locale.language == Language.HI_IN
         timing.observe_text(frame)
 
     @tts.event_handler("on_tts_request")

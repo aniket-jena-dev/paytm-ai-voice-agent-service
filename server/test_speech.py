@@ -88,6 +88,31 @@ class SpeechTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("फिर से", spoken[1])
             self.assertEqual(spoken[2], "Finished!")
 
+    async def test_missing_opening_greets_once_then_asks_for_repeat_on_next_failure(self):
+        processor = FirstPhrase(opening=True)
+        with patch.object(processor, "push_frame", new_callable=AsyncMock) as push:
+            for _ in range(2):
+                await processor.process_frame(LLMFullResponseStartFrame(), FrameDirection.DOWNSTREAM)
+                processor.generation_failed(recoverable=True, hindi=False)
+                await processor.process_frame(LLMFullResponseEndFrame(), FrameDirection.DOWNSTREAM)
+        spoken = [c.args[0].text for c in push.await_args_list if hasattr(c.args[0], "text")]
+        self.assertEqual(len(spoken), 2)
+        self.assertIn("AI assistant", spoken[0])
+        self.assertIn("repeat", spoken[1])
+
+    async def test_only_uninterrupted_empty_response_asks_for_a_repeat(self):
+        processor = FirstPhrase(hindi=True)
+        skipped = LLMFullResponseStartFrame()
+        skipped.skip_tts = True
+        with patch.object(processor, "push_frame", new_callable=AsyncMock) as push:
+            for frame in (LLMFullResponseStartFrame(), LLMTextFrame("  "), LLMFullResponseEndFrame(),
+                          LLMFullResponseStartFrame(), InterruptionFrame(), LLMFullResponseEndFrame(),
+                          skipped, LLMFullResponseEndFrame()):
+                await processor.process_frame(frame, FrameDirection.DOWNSTREAM)
+        spoken = [c.args[0].text for c in push.await_args_list if hasattr(c.args[0], "text")]
+        self.assertEqual(len(spoken), 1)
+        self.assertIn("फिर से", spoken[0])
+
     async def test_timing_splits_waits_and_excludes_text(self):
         timing = ReplyTiming()
         with (

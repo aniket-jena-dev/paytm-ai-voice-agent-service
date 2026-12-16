@@ -42,6 +42,7 @@ from bot import (
     BilingualSpeech,
     DeepgramFluxTTS,
     RehearsalTTS,
+    VoiceGoogleLLMService,
     provider_error_ends_call,
 )
 from outbox import Outbox
@@ -240,6 +241,8 @@ class ContractTests(unittest.TestCase):
         presets = self.client.get("/v1/test-presets", headers=HEADERS).json()
         self.assertEqual(presets["llmModels"][0], presets["llm"]["model"])
         self.assertIn("gemini-3.6-flash", presets["llmModels"])
+        self.assertIn("gemini-3.1-flash-lite", presets["llmModels"])
+        self.assertIn("gemini-2.5-flash-lite", presets["llmModels"])
         for model in presets["llmModels"]:
             data = payload()
             data["agent"]["llm"]["model"] = model
@@ -350,6 +353,31 @@ class ContractTests(unittest.TestCase):
 
 
 class BilingualTests(unittest.IsolatedAsyncioTestCase):
+    async def test_first_text_deadline_covers_connection_and_ignores_metadata(self):
+        async def stalled(_service, _context):
+            yield Mock(candidates=[])
+            await asyncio.Event().wait()
+
+        service = VoiceGoogleLLMService(api_key="fixture")
+        self.addAsyncCleanup(service.cleanup)
+        service.first_text_timeout = 0.05
+        with patch("bot.GoogleLLMService._stream_response", stalled):
+            with self.assertRaises(TimeoutError):
+                async for _ in service._stream_response(Mock()):
+                    pass
+
+    async def test_first_text_deadline_does_not_cut_off_an_active_answer(self):
+        async def healthy(_service, _context):
+            yield Mock(candidates=[Mock(content=Mock(parts=[Mock(text="Hello", thought=False)]))])
+            await asyncio.sleep(0.08)
+            yield Mock(candidates=[])
+
+        service = VoiceGoogleLLMService(api_key="fixture")
+        self.addAsyncCleanup(service.cleanup)
+        service.first_text_timeout = 0.05
+        with patch("bot.GoogleLLMService._stream_response", healthy):
+            self.assertEqual(len([chunk async for chunk in service._stream_response(Mock())]), 2)
+
     async def test_resume_cancels_fast_close_and_late_final_releases_turn(self):
         strategy = SpeechTimeoutUserTurnStopStrategy(user_speech_timeout=BILINGUAL_FINAL_PAUSE)
         await strategy.setup(Mock(spec=FrameProcessorSetup, task_manager=TaskManager()))
