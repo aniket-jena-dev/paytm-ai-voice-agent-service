@@ -285,7 +285,7 @@ class Sessions:
 
     async def run(self, session: Session, peer: SmallWebRTCConnection):
         def on_finish(outcome: str):
-            completed = outcome == "Peer disconnected" and session.started is not None
+            completed = outcome in {"Peer disconnected", "Idle timeout"} and session.started is not None
             self.finish(session, "completed" if completed else "failed", outcome)
 
         bucket = self.settings.recordings_bucket
@@ -435,6 +435,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         cartesia = bool(settings.cartesia_key and settings.cartesia_voice_id)
         return {
             "version": 1,
+            "controls": True,
             "languages": [
                 language for language in LANGUAGES
                 if language != "en-hi" or settings.deepgram_model in {"nova-3", "nova-3-general"}
@@ -453,7 +454,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                  "voices": [{"id": voice, "label": voice} for voice in GOOGLE_VOICES]}
                 for provider, label in (("gemini", "Gemini Flash-Lite TTS"), ("google", "Google Chirp 3 HD"))
                 if provider == "gemini" or settings.google_cloud_tts
-            ]],
+            ], *([{
+                "id": "elevenlabs", "label": "ElevenLabs", "defaultVoice": "default",
+                "voices": [{"id": "default", "label": "Configured ElevenLabs voice"}],
+            }] if settings.elevenlabs_enabled else [])],
             **({"recordings": True} if settings.can_record else {}),
         }
 

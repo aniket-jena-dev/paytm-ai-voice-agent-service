@@ -27,7 +27,9 @@ from pipecat.frames.frames import (
     VADUserStoppedSpeakingFrame,
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor, FrameProcessorSetup
+from pipecat.services.cartesia.tts import GenerationConfig
 from pipecat.services.deepgram.stt import DeepgramSTTService
+from pipecat.services.elevenlabs.tts import ElevenLabsTTSService
 from pipecat.transcriptions.language import Language
 from pipecat.turns.user_stop.speech_timeout_user_turn_stop_strategy import (
     SpeechTimeoutUserTurnStopStrategy,
@@ -44,6 +46,8 @@ from bot import (
     RehearsalTTS,
     VoiceGoogleLLMService,
     provider_error_ends_call,
+    run_bot,
+    speech_service,
 )
 from outbox import Outbox
 from recordings import CallCapture, recording_key
@@ -120,6 +124,8 @@ class ContractTests(unittest.TestCase):
     def test_auth_and_presets(self):
         self.assertEqual(self.client.get("/v1/test-presets").status_code, 401)
         presets = self.client.get("/v1/test-presets", headers=HEADERS).json()
+        self.assertTrue(presets["controls"])
+        self.assertNotIn("elevenlabs", {item["id"] for item in presets["ttsProviders"]})
         self.assertEqual(presets["tts"], {"provider": "cartesia", "voice": "default"})
         self.assertEqual(self.client.post(SESSIONS, json=payload()).status_code, 401)
         wrong_callback = {**payload(), "eventUrl": SETTINGS.callback + "/other"}
@@ -127,6 +133,41 @@ class ContractTests(unittest.TestCase):
         unsupported = payload()
         unsupported["agent"]["llm"]["model"] = "model-from-a-different-service"
         self.assertEqual(self.client.post(SESSIONS, json=unsupported, headers=HEADERS).status_code, 422)
+
+    def test_invalid_controls_are_rejected_before_connection(self):
+        self.assertEqual(Provision.model_validate(payload()).agent.idleTimeoutSeconds, 300)
+        for timeout in (4, 601, "5", 8.5, True):
+            data = payload()
+            data["agent"]["idleTimeoutSeconds"] = timeout
+            self.assertEqual(self.client.post(SESSIONS, json=data, headers=HEADERS).status_code, 422)
+        for controls in (
+            {"provider": "cartesia", "speed": 0.59}, {"provider": "cartesia", "speed": "1"},
+            {"provider": "cartesia", "speed": True}, {"provider": "cartesia", "stability": 0},
+            {"provider": "cartesia", "similarityBoost": 0.7},
+            {"provider": "deepgram", "voice": "anjali-sienna", "speed": 1.02},
+            {"provider": "gemini", "voice": "Kore", "speed": 1},
+            {"provider": "google", "voice": "Kore", "speed": 2.1},
+            {"provider": "elevenlabs", "stability": -0.1}, {"provider": "elevenlabs", "similarityBoost": 1.1},
+        ):
+            data = payload()
+            data["agent"]["tts"].update(controls)
+            with self.assertRaises(ValueError):
+                Provision.model_validate(data)
+
+    def test_elevenlabs_requires_configured_voice_and_key(self):
+        data = payload()
+        data["agent"]["tts"] = {"provider": "elevenlabs", "voice": "default", "stability": 0,
+                                "similarityBoost": 1, "speed": 1.2}
+        data["agent"]["idleTimeoutSeconds"] = 5
+        self.assertEqual(self.client.post(SESSIONS, json=data, headers=HEADERS).status_code, 422)
+        configured = replace(SETTINGS, elevenlabs_voice_id="private-voice", elevenlabs_key="private-key")
+        with TestClient(create_app(configured)) as client:
+            presets = client.get("/v1/test-presets", headers=HEADERS)
+            self.assertNotIn("private-", presets.text)
+            self.assertIn("elevenlabs", {item["id"] for item in presets.json()["ttsProviders"]})
+            self.assertEqual(client.post(SESSIONS, json=data, headers=HEADERS).status_code, 200)
+            data["agent"]["tts"]["voice"] = "another"
+            self.assertEqual(client.post(SESSIONS, json=data, headers=HEADERS).status_code, 422)
 
     def test_deepgram_only_accepts_advertised_voice_pairs(self):
         presets = self.client.get("/v1/test-presets", headers=HEADERS).json()
@@ -353,6 +394,49 @@ class ContractTests(unittest.TestCase):
 
 
 class BilingualTests(unittest.IsolatedAsyncioTestCase):
+    async def test_chirp_speed_reaches_streaming_request(self):
+        data = payload()
+        data["agent"]["tts"] = {"provider": "google", "voice": "Kore", "speed": 1.25}
+        client = AsyncMock()
+        with patch("bot.GoogleTTSService._create_client", return_value=client):
+            tts = speech_service(Provision.model_validate(data).agent, SETTINGS, Language.EN_IN)
+        self.addAsyncCleanup(tts.cleanup)
+        frames = [frame async for frame in tts.run_tts("Hello", "test")]
+        self.assertFalse(frames)
+        request = await anext(client.streaming_synthesize.call_args.args[0])
+        self.assertEqual(request.streaming_config.streaming_audio_config.speaking_rate, 1.25)
+
+    async def test_flux_speed_reaches_request(self):
+        data = payload()
+        data["agent"]["tts"] = {"provider": "deepgram", "voice": "anjali-sienna", "speed": 0.85}
+        tts = speech_service(Provision.model_validate(data).agent, SETTINGS, Language.HI_IN)
+        assert isinstance(tts, DeepgramFluxTTS)
+        self.addAsyncCleanup(tts.cleanup)
+        with patch.object(tts.http, "post") as post:
+            post.return_value.__aenter__.return_value.status = 503
+            frames = [frame async for frame in tts.run_tts("नमस्ते", "test")]
+        self.assertIsInstance(frames[0], ErrorFrame)
+        self.assertEqual(post.call_args.kwargs["params"]["speed"], 0.85)
+        self.assertEqual(post.call_args.kwargs["params"]["model"], "flux-anjali-hi")
+
+    async def test_voice_settings_reach_provider(self):
+        data = payload()
+        data["agent"]["tts"]["speed"] = 0.8
+        data["agent"]["language"] = "en-hi"
+        cartesia = speech_service(Provision.model_validate(data).agent, SETTINGS, Language.EN_IN)
+        assert isinstance(cartesia, RehearsalTTS)
+        self.addAsyncCleanup(cartesia.cleanup)
+        generation = cartesia._settings.generation_config
+        assert isinstance(generation, GenerationConfig)
+        self.assertEqual(generation.speed, 0.8)
+        configured = replace(SETTINGS, elevenlabs_voice_id="private-voice", elevenlabs_key="private-key")
+        data["agent"]["tts"] = {"provider": "elevenlabs", "voice": "default",
+                                "stability": 0, "similarityBoost": 0.9, "speed": 1.15}
+        tts = speech_service(Provision.model_validate(data).agent, configured, Language.EN_IN)
+        self.addAsyncCleanup(tts.cleanup)
+        assert isinstance(tts, ElevenLabsTTSService)
+        self.assertEqual(tts._voice_settings, {"speed": 1.15, "stability": 0, "similarity_boost": 0.9})
+
     async def test_first_text_deadline_covers_connection_and_ignores_metadata(self):
         async def stalled(_service, _context):
             yield Mock(candidates=[])
@@ -497,6 +581,48 @@ class BilingualTests(unittest.IsolatedAsyncioTestCase):
 
 
 class CallbackTests(unittest.IsolatedAsyncioTestCase):
+    async def test_idle_timeout_arms_on_connect_and_resets_for_user_turns(self):
+        data = payload()
+        del data["agent"]["firstMessage"]
+        data["agent"]["idleTimeoutSeconds"] = 23
+        agent = Provision.model_validate(data).agent
+        finish, user, transport, runner = Mock(), Mock(), Mock(), AsyncMock()
+        handlers = {}
+        user.event_handler = transport.event_handler = lambda name: lambda fn: handlers.setdefault(name, fn)
+
+        async def simulate_turn():
+            await handlers["on_client_connected"](transport, Mock())
+            schedule.assert_called_once_with(23, finish, "Idle timeout")
+            await handlers["on_user_turn_started"](user, Mock())
+            schedule.return_value.cancel.assert_called_once()
+            finish.assert_not_called()
+            await handlers["on_user_turn_idle"](user)
+            finish.assert_called_once_with("Idle timeout")
+
+        runner.run.side_effect = simulate_turn
+        with (
+            patch("bot.SmallWebRTCTransport", return_value=transport),
+            patch("bot.LLMContextAggregatorPair", return_value=(user, Mock())) as pair,
+            patch("bot.WorkerRunner", return_value=runner), patch("bot.PipelineWorker"),
+            patch("bot.Pipeline"), patch("bot.campaign_model"), patch("bot.speech_service"),
+            patch("bot.SileroVADAnalyzer"), patch("bot.get_running_loop") as loop,
+        ):
+            schedule = loop.return_value.call_later
+            await run_bot(Mock(), agent, SETTINGS, asyncio.Event(), lambda: True, finish)
+            self.assertEqual(pair.call_args.kwargs["user_params"].user_idle_timeout, 23)
+
+    async def test_connected_idle_call_completes_once(self):
+        async def idle(_peer, _agent, _settings, _stop, connected, finish, **kwargs):
+            connected()
+            finish("Idle timeout")
+            finish("Peer disconnected")
+
+        sessions = Sessions(SETTINGS, AsyncMock())
+        session = Session(Provision.model_validate(payload()))
+        with patch("service.run_bot", idle), patch.object(sessions, "queue_event") as events:
+            await sessions.run(session, AsyncMock())
+        self.assertEqual([c.args[1:] for c in events.call_args_list], [("connected",), ("completed", "Idle timeout")])
+
     async def test_stalled_peer_cleanup_is_bounded(self):
         cancelled = asyncio.Event()
 

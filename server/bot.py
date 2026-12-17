@@ -9,7 +9,7 @@
 import re
 from asyncio import Event, TaskGroup, get_running_loop, timeout_at
 from collections.abc import AsyncGenerator, Callable
-from contextlib import aclosing
+from contextlib import aclosing, nullcontext
 from socket import AF_INET
 
 import aiohttp
@@ -36,8 +36,13 @@ from pipecat.processors.aggregators.llm_response_universal import (
 )
 from pipecat.processors.audio.audio_buffer_processor import AudioBufferProcessor
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
-from pipecat.services.cartesia.tts import CartesiaHttpTTSService, CartesiaTTSService
+from pipecat.services.cartesia.tts import (
+    CartesiaHttpTTSService,
+    CartesiaTTSService,
+    GenerationConfig,
+)
 from pipecat.services.deepgram.stt import DeepgramSTTService
+from pipecat.services.elevenlabs.tts import ElevenLabsTTSService
 from pipecat.services.google.llm import GoogleLLMService
 from pipecat.services.google.tts import GeminiTTSService, GoogleTTSService
 from pipecat.services.settings import TTSSettings
@@ -129,12 +134,14 @@ class DeepgramFluxTTS(TTSService):
 
     request_timeout = 14
 
-    def __init__(self, api_key: str, voice: str, pool: aiohttp.BaseConnector | None = None):
+    def __init__(self, api_key: str, voice: str, pool: aiohttp.BaseConnector | None = None,
+                 *, speed: float = 1.0):
         super().__init__(
             settings=TTSSettings(model="flux", voice=voice, language=None),
             push_start_frame=True, push_stop_frames=True, stop_frame_timeout_s=self.request_timeout + 1,
         )
         self.api_key = api_key
+        self.speed = speed
         self.http = aiohttp.ClientSession(
             connector=pool, connector_owner=pool is None, cookie_jar=aiohttp.DummyCookieJar(),
             timeout=aiohttp.ClientTimeout(total=self.request_timeout, connect=5),
@@ -156,7 +163,8 @@ class DeepgramFluxTTS(TTSService):
                 "https://api.deepgram.com/v2/speak",
                 headers={"Authorization": f"Token {self.api_key}"},
                 allow_redirects=False,
-                params={"model": str(self._settings.voice), "encoding": "linear16", "sample_rate": 24000},
+                params={"model": str(self._settings.voice), "encoding": "linear16", "sample_rate": 24000,
+                        "speed": self.speed},
                 json={"text": text},
             ) as response:
                 if response.status != 200:
@@ -208,6 +216,8 @@ class BilingualSpeech(FrameProcessor):
                                 language=language, voice=f"{language.value}-Chirp3-HD-{self.voice}")
                         elif self.provider == "gemini":
                             delta = GeminiTTSService.Settings(language=language)
+                        elif self.provider == "elevenlabs":
+                            delta = ElevenLabsTTSService.Settings(language=language)
                         else:
                             delta = CartesiaTTSService.Settings(language=language)
                         await self.push_frame(TTSUpdateSettingsFrame(delta=delta), direction)
@@ -230,7 +240,8 @@ class VoiceGoogleLLMService(GoogleLLMService):
     async def _stream_response(self, context: LLMContext):
         # Pipecat's idle timeout starts after open_stream() returns. The
         # connection itself and thought-only chunks can otherwise stall a turn.
-        async with aclosing(super()._stream_response(context)) as stream:
+        stream = super()._stream_response(context)
+        async with aclosing(stream) if isinstance(stream, AsyncGenerator) else nullcontext():
             deadline = get_running_loop().time() + self.first_text_timeout
             while True:
                 async with timeout_at(deadline):
@@ -287,6 +298,35 @@ def campaign_context(rehearsal: Rehearsal | None) -> LLMContext:
     return LLMContext([{"role": "user", "content": "Hello?"}] if rehearsal else [])
 
 
+def speech_service(agent: Agent, settings: Settings, language: Language,
+                   speech_pool: aiohttp.BaseConnector | None = None) -> TTSService:
+    tts = agent.tts
+    if tts.provider == "deepgram":
+        _, hindi, english = DEEPGRAM_VOICES[tts.voice]
+        return DeepgramFluxTTS(
+            settings.deepgram_key, hindi if language == Language.HI_IN else english, speech_pool,
+            speed=tts.speed or 1.0,
+        )
+    if tts.provider == "google":
+        return GoogleTTSService(settings=GoogleTTSService.Settings(
+            voice=f"{language.value}-Chirp3-HD-{tts.voice}", language=language, speaking_rate=tts.speed))
+    if tts.provider == "gemini":
+        return GeminiTTSService(api_key=settings.gemini_key, settings=GeminiTTSService.Settings(
+            model="gemini-3.8-flash-lite-tts", voice=tts.voice, language=language))
+    if tts.provider == "elevenlabs":
+        return ElevenLabsTTSService(api_key=settings.elevenlabs_key, settings=ElevenLabsTTSService.Settings(
+            model="eleven_flash_v2_5", voice=settings.elevenlabs_voice_id, language=language,
+            speed=tts.speed or 1.0, stability=tts.stability if tts.stability is not None else 0.5,
+            similarity_boost=tts.similarityBoost if tts.similarityBoost is not None else 0.75,
+        ))
+    voice_id = settings.cartesia_voice_id if tts.voice == "default" else tts.voice
+    service = RehearsalTTS if agent.language == "en-hi" else CartesiaTTSService
+    return service(api_key=settings.cartesia_key, settings=service.Settings(
+        model="sonic-3.6", voice=voice_id, language=language,
+        generation_config=GenerationConfig(speed=tts.speed) if tts.speed is not None else None,
+    ))
+
+
 async def run_bot(
     connection: SmallWebRTCConnection,
     agent: Agent,
@@ -317,27 +357,7 @@ async def run_bot(
             endpointing=600 if bilingual else None,
         ),
     )
-    deepgram_voices = None
-    if agent.tts.provider == "deepgram":
-        _, hindi, english = DEEPGRAM_VOICES[agent.tts.voice]
-        deepgram_voices = (hindi, english)
-        tts: TTSService = DeepgramFluxTTS(
-            settings.deepgram_key, hindi if language == Language.HI_IN else english, speech_pool,
-        )
-    elif agent.tts.provider == "google":
-        tts = GoogleTTSService(settings=GoogleTTSService.Settings(
-            voice=f"{language.value}-Chirp3-HD-{agent.tts.voice}", language=language))
-    elif agent.tts.provider == "gemini":
-        tts = GeminiTTSService(api_key=settings.gemini_key, settings=GeminiTTSService.Settings(
-            model="gemini-3.8-flash-lite-tts", voice=agent.tts.voice, language=language))
-    else:
-        voice_id = settings.cartesia_voice_id if agent.tts.voice == "default" else agent.tts.voice
-        tts_settings = CartesiaTTSService.Settings(voice=voice_id, language=language)
-        if bilingual:
-            tts_settings.model = "sonic-3.6"
-            tts = RehearsalTTS(api_key=settings.cartesia_key, settings=tts_settings)
-        else:
-            tts = CartesiaTTSService(api_key=settings.cartesia_key, settings=tts_settings)
+    tts = speech_service(agent, settings, language, speech_pool)
     llm = campaign_model(settings.gemini_key, agent.llm.model, agent.systemPrompt, agent.language, rehearsal)
     # Let a code-switched question finish before replying to an early transcript fragment.
     turn_strategies = UserTurnStrategies(
@@ -349,11 +369,13 @@ async def run_bot(
         user_params=LLMUserAggregatorParams(
             vad_analyzer=SileroVADAnalyzer(params=vad),
             user_turn_strategies=turn_strategies,
+            user_idle_timeout=agent.idleTimeoutSeconds,
         ),
     )
     speech_processors: list[FrameProcessor] = []
     locale = None
     if bilingual:
+        deepgram_voices = DEEPGRAM_VOICES[agent.tts.voice][1:] if agent.tts.provider == "deepgram" else None
         locale = BilingualSpeech(language, deepgram_voices, provider=agent.tts.provider, voice=agent.tts.voice)
         speech_processors.append(locale)
     # All synthesis providers need the same recovery path, including Chirp.
@@ -416,6 +438,7 @@ async def run_bot(
         Pipeline([transport.input(), stt, user, llm, *speech_processors, tts, timing, transport.output(),
                   *([audio] if audio is not None else []), assistant]),
         params=PipelineParams(enable_metrics=True),
+        idle_timeout_secs=None,  # The caller idle timer must not run while the agent is thinking.
         enable_rtvi=False,
         cancel_timeout_secs=5,
     )
@@ -427,8 +450,20 @@ async def run_bot(
         tts: f"{agent.tts.provider.title()} speech synthesis",
     }
 
+    initial_idle = None
+
+    @user.event_handler("on_user_turn_started")
+    async def on_user_turn_started(_user, _strategy):
+        if initial_idle:
+            initial_idle.cancel()
+
+    @user.event_handler("on_user_turn_idle")
+    async def on_user_turn_idle(_user):
+        finish("Idle timeout")
+
     @transport.event_handler("on_client_connected")
     async def on_client_connected(_transport, _client):
+        nonlocal initial_idle
         if not connected():
             return
         if rehearsal or agent.firstMessage:
@@ -437,6 +472,9 @@ async def run_bot(
             await worker.queue_frames([LLMRunFrame()])
         elif agent.firstMessage:
             await worker.queue_frames([TTSSpeakFrame(agent.firstMessage, append_to_context=True)])
+        else:
+            # Pipecat starts its idle timer only after the first turn.
+            initial_idle = get_running_loop().call_later(agent.idleTimeoutSeconds, finish, "Idle timeout")
 
     @transport.event_handler("on_client_disconnected")
     async def on_client_disconnected(_transport, _client):
@@ -463,6 +501,8 @@ async def run_bot(
             await runner.run()
         finally:
             watcher.cancel()
+            if initial_idle:
+                initial_idle.cancel()
             if audio is not None:
                 # A provider can stall the pipeline's CancelFrame before it reaches the recorder.
                 await audio.stop_recording()

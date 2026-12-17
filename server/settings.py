@@ -6,7 +6,14 @@ from typing import Annotated, Literal
 from urllib.parse import urlsplit
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, StringConstraints, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    field_validator,
+    model_validator,
+)
 
 Preset = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}$")]
 LanguageCode = Literal["en-IN", "en-US", "hi-IN", "en-hi"]
@@ -30,6 +37,12 @@ DEEPGRAM_VOICES = {
     "anjali-sienna": ("Anjali / Sienna", "flux-anjali-hi", "flux-sienna-en"),
     "jyoti-haley": ("Jyoti / Haley", "flux-jyoti-hi", "flux-haley-en"),
 }
+SPEED_LIMITS = {
+    "deepgram": (0.5, 1.5),
+    "google": (0.25, 2.0),
+    "cartesia": (0.6, 1.5),
+    "elevenlabs": (0.7, 1.2),
+}
 
 
 class ContractModel(BaseModel):
@@ -47,8 +60,23 @@ class LanguageModel(ContractModel):
 
 
 class TextToSpeech(ContractModel):
-    provider: Literal["cartesia", "deepgram", "google", "gemini"]
+    provider: Literal["cartesia", "deepgram", "google", "gemini", "elevenlabs"]
     voice: Preset
+    speed: float | None = Field(default=None, strict=True, allow_inf_nan=False)
+    stability: float | None = Field(default=None, strict=True, ge=0, le=1)
+    similarityBoost: float | None = Field(default=None, strict=True, ge=0, le=1)
+
+    @model_validator(mode="after")
+    def validate_controls(self):
+        if self.provider != "elevenlabs" and (self.stability is not None or self.similarityBoost is not None):
+            raise ValueError("Stability and similarity boost require ElevenLabs")
+        if self.speed is not None:
+            limits = SPEED_LIMITS.get(self.provider)
+            if not limits or not limits[0] <= self.speed <= limits[1]:
+                raise ValueError("Unsupported speed for this speech provider")
+            if self.provider == "deepgram" and not (self.speed * 20).is_integer():
+                raise ValueError("Flux requires speed increments of 0.05")
+        return self
 
 
 class Agent(ContractModel):
@@ -59,6 +87,7 @@ class Agent(ContractModel):
     stt: SpeechToText
     llm: LanguageModel
     tts: TextToSpeech
+    idleTimeoutSeconds: int = Field(default=300, strict=True, ge=5, le=600)
 
     @field_validator("systemPrompt")
     @classmethod
@@ -125,6 +154,12 @@ class Settings:
     recordings_bucket: str | None = None
     local_recordings: Path | None = None
     google_cloud_tts: bool = False
+    elevenlabs_key: str = field(default="", repr=False)
+    elevenlabs_voice_id: str = ""
+
+    @property
+    def elevenlabs_enabled(self) -> bool:
+        return bool(self.elevenlabs_key and re.fullmatch(r"[A-Za-z0-9_-]{1,100}", self.elevenlabs_voice_id))
 
     @property
     def can_record(self) -> bool:
@@ -183,6 +218,8 @@ class Settings:
             recordings_bucket=recordings_bucket or None,
             local_recordings=local_recordings,
             google_cloud_tts=os.getenv("GOOGLE_CLOUD_TTS", "1" if os.getenv("K_SERVICE") else "0") == "1",
+            elevenlabs_key=os.getenv("ELEVENLABS_API_KEY", "").strip(),
+            elevenlabs_voice_id=os.getenv("ELEVENLABS_VOICE_ID", "").strip(),
         )
 
     @property
@@ -194,13 +231,19 @@ class Settings:
         return tuple(dict.fromkeys((self.gemini_model, *VERIFIED_GEMINI_MODELS)))
 
     def supports(self, agent: Agent) -> bool:
-        valid_voice = (
-            agent.tts.voice in DEEPGRAM_VOICES if agent.tts.provider == "deepgram"
-            else agent.tts.voice in GOOGLE_VOICES and (agent.tts.provider == "gemini" or self.google_cloud_tts)
-            if agent.tts.provider in {"google", "gemini"}
-            else bool(self.cartesia_key and self.cartesia_voice_id) and (
-                agent.tts.voice in {"default", self.cartesia_voice_id} or agent.tts.voice in CARTESIA_VOICES)
-        )
+        voice = agent.tts.voice
+        match agent.tts.provider:
+            case "deepgram":
+                valid_voice = voice in DEEPGRAM_VOICES
+            case "google" | "gemini":
+                valid_voice = voice in GOOGLE_VOICES and (agent.tts.provider == "gemini" or self.google_cloud_tts)
+            case "elevenlabs":
+                valid_voice = self.elevenlabs_enabled and voice == "default"
+            case "cartesia":
+                valid_voice = bool(self.cartesia_key and self.cartesia_voice_id) and (
+                    voice in {"default", self.cartesia_voice_id} or voice in CARTESIA_VOICES)
+            case _:
+                return False
         return (
             agent.stt.model == self.deepgram_model
             and (agent.language != "en-hi" or agent.stt.model in {"nova-3", "nova-3-general"})

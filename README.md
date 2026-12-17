@@ -15,6 +15,20 @@ Gemini speech uses the server Google API key. Google Chirp 3 HD uses Application
 
 On Windows, the selector event loop keeps Deepgram's streaming WebSocket responsive. The `default` voice preset resolves to the service's `CARTESIA_VOICE_ID`. Raw provider credentials stay server-side. This service uses one worker with in-memory sessions. Restarting it discards session credentials. A session can negotiate one audio connection and runs for up to ten minutes.
 
+## Voice controls
+
+The v1 presets endpoint advertises `controls: true`. Send `agent.idleTimeoutSeconds` as an integer from 5 to 600 (default 300). The timer counts silence when the caller should speak, including the first turn in caller-first sessions. The ten-minute session limit still applies.
+
+| Provider | Optional `agent.tts.speed` |
+| --- | --- |
+| Google Chirp 3 HD | 0.25–2.0 |
+| Deepgram Flux | 0.5–1.5 in steps of 0.05 |
+| Cartesia | 0.6–1.5 |
+| ElevenLabs | 0.7–1.2 |
+| Gemini TTS | Omit |
+
+Normal speed is 1.0. To offer ElevenLabs Flash v2.5, configure both `ELEVENLABS_API_KEY` and `ELEVENLABS_VOICE_ID` on the voice service. The dashboard selects `provider: "elevenlabs"` with `voice: "default"`. Only that provider accepts `tts.stability` and `tts.similarityBoost`, each from 0 to 1 with defaults of 0.5 and 0.75. The catalog does not probe provider credits or availability.
+
 ## Cloud Run deployment
 
 Build the image with `server/` as the Docker context. The container listens on Cloud Run's `PORT`. Create the first revision with a dedicated runtime service account, a maximum of one instance, and CPU allocated outside requests so the WebRTC pipeline can continue after signaling returns.
