@@ -741,7 +741,7 @@ class CallbackTests(unittest.IsolatedAsyncioTestCase):
             sessions = Sessions(SETTINGS, client)
             session = Session(Provision.model_validate(payload()))
             sessions.connected(session)
-            sessions.finish(session, "completed", "Operator ended the test")
+            sessions.finish(session, "completed", "Operator ended the call")
             assert session.delivery is not None
             await session.delivery
             self.assertEqual(events, ["connected", "completed"])
@@ -797,7 +797,7 @@ class CallbackTests(unittest.IsolatedAsyncioTestCase):
             sessions = Sessions(SETTINGS, client)
             session = Session(Provision.model_validate({**payload(), "capture": True}))
             sessions.connected(session)
-            sessions.finish(session, "completed", "Operator ended the test")
+            sessions.finish(session, "completed", "Operator ended the call")
             capture = CallCapture()
             capture.append_turn("caller", "Can you switch to English?")
             capture.append_audio(b"\x00" * 8)
@@ -828,7 +828,7 @@ class CallbackTests(unittest.IsolatedAsyncioTestCase):
             sessions = Sessions(SETTINGS, client)
             session = Session(Provision.model_validate(payload()))
             self.assertTrue(sessions.connected(session))
-            sessions.finish(session, "completed", "Operator ended the test")
+            sessions.finish(session, "completed", "Operator ended the call")
             sessions.finish(session, "failed", "Late failure")
             self.assertFalse(sessions.connected(session))
             assert session.delivery is not None

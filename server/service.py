@@ -360,7 +360,7 @@ class Sessions:
         if session.terminal or monotonic() < session.deadline:
             return
         if session.started is not None:
-            self.finish(session, "completed", "Test call reached its time limit")
+            self.finish(session, "completed", "Call reached its time limit")
         elif session.offered:
             self.finish(session, "failed", "Browser audio did not connect")
         else:
@@ -612,7 +612,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if session is not None:
             sessions.finish(
                 session, "completed" if session.started is not None else "cancelled",
-                "Operator ended the test",
+                "Operator ended the call",
             )
         return Response(status_code=204)
 

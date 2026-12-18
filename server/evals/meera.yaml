@@ -7,7 +7,7 @@ scenarios:
             text_matches:
               - '(?i)\bmeera\b'
               - '(?i)\b(?:AI|artificial intelligence)\b'
-              - '(?i)rehearsal'
+              - '(?is)^(?!.*(?:rehearsal|simulation|practice call|test call|demo call))'
               - '(?i)digital gold'
               - '(?is)^(?!.*(?:silver|mutual funds?|your enquiry|you enquired))'
       - user: "How does digital gold work, and does SEBI regulate it?"
