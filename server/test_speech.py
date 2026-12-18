@@ -15,7 +15,7 @@ from pipecat.frames.frames import (
 )
 from pipecat.processors.frame_processor import FrameDirection
 
-from speech import FirstPhrase, ReplyTiming, pronounce_sip, speech_pcm
+from speech import FirstPhrase, ReplyTiming, pronounce_terms, speech_pcm
 
 
 def wav(size, channels=1):
@@ -24,14 +24,18 @@ def wav(size, channels=1):
 
 
 class SpeechTests(unittest.IsolatedAsyncioTestCase):
-    async def test_sip_pronunciation(self):
+    async def test_voice_pronunciation(self):
         for phrase, spoken in (
+            ("I'm Meera from PAI.", "I'm Meera from Pie."),
+            ("PAI’s AI assistant", "Pie’s AI assistant"),
+            ("मैं PAI से मीरा हूँ।", "मैं पाई से मीरा हूँ।"),
+            ("PAID", "PAID"),
             ("A SIP, or two SIPs?", "An ess eye pee, or two ess eye pees?"),
             ("हाँ, SIP बंद कर सकते हैं।", "हाँ, ess eye pee बंद कर सकते हैं।"),
             ("S-I-P और एसआईपी", "ess eye pee और ess eye pee"),
             ("Take a sip. SIPHON", "Take a sip. SIPHON"),
         ):
-            self.assertEqual(await pronounce_sip(phrase, "sentence"), spoken)
+            self.assertEqual(await pronounce_terms(phrase, "sentence"), spoken)
 
     async def test_first_audio_before_eof_and_odd_chunk_alignment(self):
         for size in (6, 0x7FFF0000):

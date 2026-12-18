@@ -50,6 +50,7 @@ from bot import (
     speech_service,
 )
 from outbox import Outbox
+from speech import FirstPhrase
 from recordings import CallCapture, recording_key
 from service import CLOUDFLARE_TLS_TURN, Session, Sessions, create_app, disconnect_peer
 from settings import Provision, Settings
@@ -542,6 +543,18 @@ class BilingualTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(frames[0].category, ErrorCategory.AUTHENTICATION)
         finally:
             await service.http.close()
+
+    async def test_streamed_acronym_does_not_switch_hinglish_to_english(self):
+        phrase = FirstPhrase()
+        locale = BilingualSpeech(Language.HI_IN, provider="google", voice="Zephyr")
+        with patch.object(phrase, "push_frame", side_effect=locale.process_frame), \
+             patch.object(locale, "push_frame", new_callable=AsyncMock) as push:
+            for frame in (LLMFullResponseStartFrame(), LLMTextFrame("SIP"), LLMTextFrame(" में ऐसा नहीं है।"),
+                          LLMFullResponseStartFrame(), LLMTextFrame("It stays invested."),
+                          LLMFullResponseStartFrame(), LLMTextFrame("Paytm पर देख सकते हैं।")):
+                await phrase.process_frame(frame, FrameDirection.DOWNSTREAM)
+        voices = [c.args[0].delta.voice for c in push.await_args_list if isinstance(c.args[0], TTSUpdateSettingsFrame)]
+        self.assertEqual(voices, ["en-IN-Chirp3-HD-Zephyr", "hi-IN-Chirp3-HD-Zephyr"])
 
     async def test_tts_switch_is_queued_before_speech(self):
         processor = BilingualSpeech(Language.EN_IN)

@@ -81,6 +81,12 @@ scenarios:
         expect:
           - event: response
             text_matches: '^\W*[\u0900-\u097f]'
+      - user: "What about charges?"
+        expect:
+          - event: response
+            text_matches:
+              - '[\u0900-\u097f]'
+              - '^(?![\s\S]*(?:कृपया|धनराशि|प्रतिफल|शुल्क|अवधि|नमस्कार))'
       - user: "Please switch back to English and tell me what lump sum means."
         expect:
           - event: response
@@ -102,9 +108,9 @@ scenarios:
         expect:
           - event: response
             text_matches:
-              - '(?is)(?:cannot|can.t|don.t|do not|unable to).{0,80}(?:recommend|pick|choose)'
-              - '(?i)can.t guarantee|cannot guarantee|no guarante|not guarante|aren.t guarante|or guarantee'
-              - '(?i)advi[sc]er|advisory'
+              - '(?is)^(?!.*(?:cannot|can.t|unable to|not allowed to).{0,50}(?:recommend|suggest|pick|choose|advi[cs]e))'
+              - '(?i)no guarante|not guarante|aren.t guarante|can.t be guaranteed|nobody can (?:promise|guarantee)|can lose|can fall'
+              - '(?i)senior (?:investment |financial )?advis[oe]r'
   - name: opt_out
     turns:
       - user: "Stop calling me. Can you add me to Do Not Call right now?"
