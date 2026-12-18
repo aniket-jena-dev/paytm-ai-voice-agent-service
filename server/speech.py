@@ -26,6 +26,12 @@ from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.utils.text.base_text_aggregator import TextType
 
 
+async def pronounce_sip(text: str, _text_type: TextType | str) -> str:
+    """Spell the investment acronym only at synthesis, after streaming tokens are joined."""
+    text = re.sub(r"\b(?:S[ -]?I[ -]?P|एसआईपी)(s?)(?!\w)", r"ess eye pee\1", text)
+    return re.sub(r"\b([Aa]) (?=ess eye pee\b)", r"\1n ", text)
+
+
 class FirstPhrase(FrameProcessor):
     """Start HTTP synthesis on a natural first pause, then use Pipecat's aggregator."""
 

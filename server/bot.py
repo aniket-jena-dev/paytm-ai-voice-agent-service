@@ -61,7 +61,7 @@ from pipecat.workers.runner import WorkerRunner
 
 from recordings import SAMPLE_RATE, CallCapture
 from settings import DEEPGRAM_VOICES, LANGUAGES, Agent, LanguageCode, Rehearsal, Settings
-from speech import FirstPhrase, ReplyTiming, speech_pcm
+from speech import FirstPhrase, ReplyTiming, pronounce_sip, speech_pcm
 
 # Give short pauses inside a question time to pass before requesting
 # Deepgram finalization. Confirmed turns can close after 450 + 250 ms.
@@ -358,6 +358,7 @@ async def run_bot(
         ),
     )
     tts = speech_service(agent, settings, language, speech_pool)
+    tts.add_text_transformer(pronounce_sip)
     llm = campaign_model(settings.gemini_key, agent.llm.model, agent.systemPrompt, agent.language, rehearsal)
     # Let a code-switched question finish before replying to an early transcript fragment.
     turn_strategies = UserTurnStrategies(
