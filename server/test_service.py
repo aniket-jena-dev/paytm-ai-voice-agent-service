@@ -12,6 +12,7 @@ from uuid import uuid4
 
 import aiohttp
 import httpx
+from google.genai.errors import ServerError
 from aiortc import AudioStreamTrack, RTCConfiguration, RTCPeerConnection, RTCSessionDescription
 from fastapi.testclient import TestClient
 from pipecat.frames.frames import (
@@ -45,6 +46,7 @@ from bot import (
     DeepgramFluxTTS,
     RehearsalTTS,
     VoiceGoogleLLMService,
+    campaign_model,
     provider_error_ends_call,
     run_bot,
     speech_service,
@@ -437,6 +439,31 @@ class BilingualTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(tts.cleanup)
         assert isinstance(tts, ElevenLabsTTSService)
         self.assertEqual(tts._voice_settings, {"speed": 1.15, "stability": 0, "similarity_boost": 0.9})
+
+    async def test_retry_only_before_speech_and_only_once(self):
+        service = campaign_model("fixture", "gemini-3.5-flash-lite", "Hi", "en-hi", "unknown")
+        self.addAsyncCleanup(service.cleanup)
+        attempts = 0
+        spoken = Mock(candidates=[Mock(content=Mock(parts=[Mock(text="Hello", thought=False)]))])
+
+        async def overloaded(_service, _context):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise ServerError(503, {})
+            yield spoken
+            raise TimeoutError()
+
+        with patch("bot.GoogleLLMService._stream_response", overloaded):
+            stream = service._stream_response(Mock())
+            self.assertIs(await anext(stream), spoken)
+            with self.assertRaises(TimeoutError):
+                await anext(stream)
+            self.assertEqual(attempts, 2)
+            with self.assertRaises(TimeoutError):
+                async for _ in service._stream_response(Mock()):
+                    pass
+            self.assertEqual(attempts, 3)
 
     async def test_first_text_deadline_covers_connection_and_ignores_metadata(self):
         async def stalled(_service, _context):

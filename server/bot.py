@@ -13,6 +13,8 @@ from contextlib import aclosing, nullcontext
 from socket import AF_INET
 
 import aiohttp
+from google.genai.errors import ServerError
+from google.genai.types import HttpOptions, HttpRetryOptions
 from pipecat.audio.vad.silero import SileroVADAnalyzer
 from pipecat.audio.vad.vad_analyzer import VADParams
 from pipecat.frames.frames import (
@@ -240,26 +242,34 @@ def provider_error_ends_call(frame: ErrorFrame) -> bool:
 class VoiceGoogleLLMService(GoogleLLMService):
     """Bound time to the first spoken text, including the initial HTTP request."""
 
-    first_text_timeout = 6.0
+    first_text_timeout = 9.0
 
     async def _stream_response(self, context: LLMContext):
         # Pipecat's idle timeout starts after open_stream() returns. The
         # connection itself and thought-only chunks can otherwise stall a turn.
-        stream = super()._stream_response(context)
-        async with aclosing(stream) if isinstance(stream, AsyncGenerator) else nullcontext():
-            deadline = get_running_loop().time() + self.first_text_timeout
-            while True:
-                async with timeout_at(deadline):
-                    chunk = await anext(stream, None)
-                if chunk is None:
-                    return
-                if deadline is not None and any(
-                    part.text and part.text.strip() and not part.thought
-                    for candidate in chunk.candidates or [] if candidate.content
-                    for part in candidate.content.parts or []
-                ):
-                    deadline = None
-                yield chunk
+        deadline = get_running_loop().time() + self.first_text_timeout
+        for attempt in range(2):
+            stream = super()._stream_response(context)
+            async with aclosing(stream) if isinstance(stream, AsyncGenerator) else nullcontext():
+                while True:
+                    try:
+                        async with timeout_at(deadline):
+                            chunk = await anext(stream, None)
+                    except (ServerError, TimeoutError) as exc:
+                        # Retry only a stalled or overloaded request that never started speaking.
+                        if (attempt or deadline is None or get_running_loop().time() >= deadline
+                                or (isinstance(exc, ServerError) and exc.code != 503)):
+                            raise
+                        break
+                    if chunk is None:
+                        return
+                    if deadline is not None and any(
+                        part.text and part.text.strip() and not part.thought
+                        for candidate in chunk.candidates or [] if candidate.content
+                        for part in candidate.content.parts or []
+                    ):
+                        deadline = None
+                    yield chunk
 
 
 def campaign_model(
@@ -285,9 +295,9 @@ def campaign_model(
         )
     return VoiceGoogleLLMService(
         api_key=api_key,
-        # A stalled voice turn needs a spoken recovery before the caller gives up.
-        # Do not race another generation or retry a partial answer.
-        stream_idle_timeout_secs=5.0,
+        # Keep retries inside the turn budget. Never back off on quota errors.
+        http_options=HttpOptions(retry_options=HttpRetryOptions(attempts=1)),
+        stream_idle_timeout_secs=4.5,
         settings=GoogleLLMService.Settings(
             model=model,
             system_instruction=(
